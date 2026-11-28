@@ -6,17 +6,18 @@ import argparse
 import sys
 from pathlib import Path
 
-from data_quality_agent.evaluation import evaluate_cases, load_cases
-from data_quality_agent.harness.model import configured_model
+from data_quality_agent.evaluation import load_cases
+from data_quality_agent.evaluation.runner import evaluate_comparison
+from data_quality_agent.harness.model import DEFAULT_MODEL, configured_model, validate_model_name
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Evaluate deterministic pipeline behavior and, optionally, agent trajectories.",
+        description="Evaluate agent trajectories across one to three OpenAI models.",
     )
     parser.add_argument(
-        "--agents", action="store_true",
-        help="Also run the configured model and check incident decisions, required roles, and action traces.",
+        "--model", action="append", dest="models",
+        help="OpenAI model identifier; repeat up to three times (default: gpt-4.1-mini).",
     )
     parser.add_argument(
         "--scenario", action="append", dest="scenario_ids",
@@ -41,9 +42,12 @@ def main(argv: list[str] | None = None) -> int:
         unknown = set(args.scenario_ids or []) - known
         if unknown:
             parser.error(f"unknown scenario ID(s): {', '.join(sorted(unknown))}")
-        report = evaluate_cases(
-            with_agents=args.agents,
-            model=configured_model() if args.agents else None,
+        names = [validate_model_name(name) for name in (args.models or [DEFAULT_MODEL])]
+        if not 1 <= len(names) <= 3 or len(set(names)) != len(names):
+            raise ValueError("Select one to three distinct models.")
+        models = [configured_model(name) for name in names]
+        report = evaluate_comparison(
+            models,
             scenario_ids=args.scenario_ids,
             split=args.split,
             workdir=args.workdir,
@@ -63,4 +67,6 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Could not write evaluation report: {error}", file=sys.stderr)
             return 2
         print(f"Evaluation report written to {args.output}")
-    return 0 if report.failed_cases == 0 else 1
+    if report.error:
+        return 2
+    return 0 if all(item.failed_cases == 0 for item in report.reports) else 1

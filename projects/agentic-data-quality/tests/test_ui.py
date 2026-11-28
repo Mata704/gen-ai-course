@@ -2,6 +2,7 @@ from pathlib import Path
 import json
 import sqlite3
 from datetime import timedelta
+from threading import Event
 
 import pytest
 from streamlit.testing.v1 import AppTest
@@ -30,6 +31,16 @@ def ui_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 @pytest.fixture
 def simulator(tmp_path: Path) -> PipelineSimulator:
     return PipelineSimulator(warehouse_path=tmp_path / "output.sqlite3")
+
+
+@pytest.fixture
+def agent_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    from test_agents import scripted_model
+
+    def factory(name: str):
+        return scripted_model()
+    monkeypatch.setattr("data_quality_agent.harness.model.configured_model", factory)
+    monkeypatch.setattr("data_quality_agent.ui.incidents.configured_model", factory)
 
 
 def test_tracker_shows_the_current_step_while_the_run_is_in_progress(
@@ -81,7 +92,7 @@ def test_restarting_agent_analysis_clears_the_previous_stage_end(simulator: Pipe
     assert tracker.current_step.duration_seconds is None
 
 
-def test_app_runs_selected_scenarios_and_keeps_their_history(ui_database: Path) -> None:
+def test_app_runs_selected_scenarios_and_keeps_their_history(ui_database: Path, agent_model: None) -> None:
     database = ui_database
     app = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
     assert not app.exception
@@ -107,13 +118,59 @@ def test_app_runs_selected_scenarios_and_keeps_their_history(ui_database: Path) 
     assert fresh.subheader[0].value == "✅ Concluída — healthy-orders"
 
 
-def test_frontend_accepts_corrections_for_the_same_incident(ui_database: Path) -> None:
+def test_missing_agent_configuration_preserves_incident_and_reports_error(
+    ui_database: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def missing_model(name: str) -> str:
+        raise ValueError("OPENAI_API_KEY não está configurada.")
+
+    monkeypatch.setattr("data_quality_agent.harness.model.configured_model", missing_model)
+    app = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
+    app.button(key="execute_pipeline").click().run()
+    assert not app.error
+    app.selectbox(key="scenario").select("orders-quality-issues")
+    app.button(key="execute_pipeline").click().run()
+
+    service = PipelineService(ui_database)
+    blocked = service.runs.list_runs(status="blocked")[0]
+    assert service.incidents.get_for_run(blocked.run_id) is not None
+    assert app.radio(key="selected_run").value == blocked.run_id
+    assert any("OPENAI_API_KEY" in error.value for error in app.error)
+    assert not any(widget.key == "run_agents" for widget in app.checkbox)
+    assert any(button.key == f"analyze_{blocked.run_id}" for button in app.button)
+
+
+def test_execution_uses_custom_model_for_automatic_investigation(
+    ui_database: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from test_agents import scripted_model
+
+    selected = []
+
+    def factory(name: str):
+        selected.append(name)
+        return scripted_model()
+
+    monkeypatch.setattr("data_quality_agent.harness.model.configured_model", factory)
+    app = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
+    app.selectbox(key="execution_model").select("Outro").run()
+    app.text_input(key="execution_custom_model").set_value("my-custom-model")
+    app.selectbox(key="scenario").select("orders-quality-issues")
+    app.button(key="execute_pipeline").click().run()
+    assert not app.exception
+    assert selected == ["my-custom-model"]
+    run = PipelineService(ui_database).runs.list_runs()[0]
+    assert PipelineService(ui_database).incidents.list_sessions(run.run_id)
+
+
+def test_frontend_accepts_corrections_for_the_same_incident(ui_database: Path, agent_model: None) -> None:
     database = ui_database
     app = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
     app.selectbox(key="scenario").select("orders-quality-issues")
     app.button(key="execute_pipeline").click().run()
     service = PipelineService(database)
     original = service.runs.list_runs()[0]
+    assert service.incidents.list_sessions(original.run_id)
     records = json.loads((DATASETS_DIR / "orders.json").read_text(encoding="utf-8"))
     invalid = [dict(row) for row in records]
     invalid[0]["amount"] = -1
@@ -124,6 +181,7 @@ def test_frontend_accepts_corrections_for_the_same_incident(ui_database: Path) -
     latest = service.runs.list_runs()[0]
     assert latest.status == "blocked"
     assert service.incidents.get_for_run(latest.run_id).incident_id == original.run_id
+    assert service.incidents.list_sessions(latest.run_id)
 
     app.text_area(key=f"corrected_batch_{latest.run_id}").set_value(json.dumps(records))
     app.text_input(key=f"correction_reason_{latest.run_id}").set_value("Valor corrigido.")
@@ -140,12 +198,12 @@ def test_frontend_accepts_corrections_for_the_same_incident(ui_database: Path) -
     assert any("Incidente resolvido" in success.value for success in fresh.success)
 
 
-def test_rule_change_ui_requires_attestation_and_a_second_approver(ui_database: Path) -> None:
+def test_rule_change_ui_requires_attestation_and_a_second_approver(ui_database: Path, agent_model: None) -> None:
     database = ui_database
     app = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
     app.selectbox(key="scenario").select("orders-late-low-volume")
     app.button(key="execute_pipeline").click().run()
-    incident_id = app.checkbox[0].key.rsplit("_", 1)[1]
+    incident_id = PipelineService(database).runs.list_runs()[0].run_id
 
     app.text_input(key=f"rule_requester_{incident_id}").set_value("analyst")
     app.text_input(key=f"rule_reason_{incident_id}").set_value("Known partial delivery")
@@ -193,16 +251,25 @@ def test_ui_accepts_a_custom_batch_and_rejects_invalid_json(ui_database: Path) -
     assert len(PipelineService(database).runs.get_output(summary.run_id)) == 40
 
 
-def test_ui_runs_evaluations_and_loads_persisted_history(ui_database: Path) -> None:
+def test_ui_runs_evaluations_and_loads_persisted_history(
+    ui_database: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("data_quality_agent.ui.evaluations.configured_model", lambda name: f"openai:{name}")
     database = ui_database
     app = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
     app.radio(key="workspace_page").set_value("Avaliação").run()
     app.multiselect(key="evaluation_cases").set_value(["healthy-orders"])
+    app.multiselect(key="evaluation_models").set_value(["gpt-4.1-mini", "gpt-4.1"])
+    app.text_input(key="evaluation_custom_models").set_value("my-custom-model")
     app.button(key="execute_evaluation").click().run()
 
     assert not app.exception
     [evaluation] = EvaluationRepository(Database(database)).list_reports()
-    assert evaluation[1].passed_cases == 1
+    assert [item.model_name for item in evaluation[1].reports] == [
+        "openai:gpt-4.1-mini", "openai:gpt-4.1", "openai:my-custom-model",
+    ]
+    assert all(item.passed_cases == 1 for item in evaluation[1].reports)
+    assert not any(widget.key == "evaluation_agents" for widget in app.checkbox)
     assert RunRepository(Database(database)).list_runs() == []
     assert any("Timeline" in markdown.value for markdown in app.markdown)
 
@@ -210,6 +277,63 @@ def test_ui_runs_evaluations_and_loads_persisted_history(ui_database: Path) -> N
     fresh.radio(key="workspace_page").set_value("Avaliação").run()
     assert not fresh.exception
     assert fresh.selectbox(key="selected_evaluation").value == evaluation[0]
+
+
+def test_ui_rejects_more_than_three_evaluation_models(
+    ui_database: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("data_quality_agent.ui.evaluations.configured_model", lambda name: f"openai:{name}")
+    app = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
+    app.radio(key="workspace_page").set_value("Avaliação").run()
+    app.multiselect(key="evaluation_models").set_value(["gpt-4.1-mini", "gpt-4.1", "gpt-4.1-nano"])
+    app.text_input(key="evaluation_custom_models").set_value("extra-model")
+    app.button(key="execute_evaluation").click().run()
+    assert any("três modelos" in error.value for error in app.error)
+    assert EvaluationRepository(Database(ui_database)).list_reports() == []
+
+
+def test_monitor_shows_background_action_agent_steps_and_final_result(
+    ui_database: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from test_agents import scripted_model
+
+    service = PipelineService(ui_database)
+    source = service.run(SCENARIOS_DIR / "few_invalid_records.json")
+    started, release = Event(), Event()
+    original_run = service._run
+
+    def wait_for_release(*args, run_id=None, **kwargs):
+        if run_id is not None:
+            started.set()
+            if not release.wait(timeout=30):
+                raise TimeoutError("Test did not release the action worker.")
+        return original_run(*args, run_id=run_id, **kwargs)
+
+    monkeypatch.setattr(service, "_run", wait_for_release)
+    try:
+        outcome = service.analyze(source.run_id, scripted_model(action="quarantine_failed_records"))
+        assert outcome.status == "waiting_for_action"
+        assert started.wait(timeout=5)
+        app = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
+        assert not app.exception
+        assert any("À espera da ação automática" in item.value for item in app.markdown)
+        assert any("Atualização automática" in item.value for item in app.caption)
+        assert any("Atividade recente dos agentes" == item.label for item in app.expander)
+        assert any("Remediation" in item.value for item in app.caption)
+        assert any("quarantine_failed_records" in item.value for item in app.text)
+        assert not any(widget.key == "evaluation_cases" for widget in app.multiselect)
+    finally:
+        release.set()
+    service.wait_for_background_actions(source.run_id, timeout=30)
+    app.run()
+    assert not app.exception
+    assert any("Incidente resolvido" in item.value for item in app.markdown)
+    assert any('aria-label="Tentativa automática 1"' in item.value for item in app.markdown)
+    assert not any("Atualização automática" in item.value for item in app.caption)
+
+    app.radio(key="workspace_page").set_value("Avaliação").run()
+    assert app.multiselect(key="evaluation_cases")
+    assert not any(widget.key == "scenario" for widget in app.selectbox)
 
 
 def test_ui_displays_recorded_tokens_and_filterable_logs(ui_database: Path) -> None:
@@ -359,7 +483,6 @@ def test_ui_clean_requires_confirmation_and_resets_the_screen(ui_database: Path,
     assert len(service.runs.list_runs()) == 2
     assert not any(button.key == "confirm_clean_workspace" for button in app.button)
     app.session_state["stale_context"] = "Discard this state."
-    app.checkbox(key="run_agents").check()
     app.radio(key="workspace_page").set_value("Observabilidade").run()
     app.button(key="clean_workspace").click().run()
     app.button(key="confirm_clean_workspace").click().run()
@@ -368,7 +491,7 @@ def test_ui_clean_requires_confirmation_and_resets_the_screen(ui_database: Path,
     assert not app.error
     assert service.runs.list_runs() == []
     assert app.radio(key="workspace_page").value == "Execuções"
-    assert app.checkbox(key="run_agents").value is False
+    assert not any(widget.key == "run_agents" for widget in app.checkbox)
     assert app.selectbox(key="scenario").value == "healthy-orders"
     assert "database" not in app.session_state
     assert "stale_context" not in app.session_state
@@ -413,10 +536,9 @@ def test_agent_created_attempt_is_inline_and_has_separate_collapsible_telemetry(
 
     monkeypatch.setattr(
         "data_quality_agent.harness.model.configured_model",
-        lambda: scripted_model(action="quarantine_failed_records"),
+        lambda name: scripted_model(action="quarantine_failed_records"),
     )
     app = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
-    app.checkbox(key="run_agents").check()
     app.selectbox(key="scenario").select("orders-few-invalid")
     app.button(key="execute_pipeline").click().run()
     assert not app.exception

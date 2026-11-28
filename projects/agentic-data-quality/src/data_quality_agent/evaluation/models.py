@@ -51,6 +51,7 @@ class EvaluationCaseResult(BaseModel):
     run_id: str | None
     checks: list[EvaluationCheck]
     error_type: str | None = None
+    error_message: str | None = None
     duration_ms: float | None = None
     model_calls: list[ModelCall] = Field(default_factory=list)
     control_database: str | None = None
@@ -66,3 +67,12 @@ class EvaluationReport(BaseModel):
     passed_cases: int
     failed_cases: int
     results: list[EvaluationCaseResult]
+
+
+class EvaluationComparison(BaseModel):
+    comparison_version: Literal[1] = 1
+    requested_models: list[str]
+    started_at: datetime
+    finished_at: datetime
+    reports: list[EvaluationReport]
+    error: str | None = None

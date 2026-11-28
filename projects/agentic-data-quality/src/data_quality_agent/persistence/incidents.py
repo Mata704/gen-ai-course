@@ -99,7 +99,7 @@ class IncidentRepository:
                 "WHERE incident_id = ? AND status = 'correcting'", (_now(), incident_id),
             )
 
-    def start_session(self, session_id: str, run_id: str) -> None:
+    def start_session(self, session_id: str, run_id: str, selected_model: str | None = None) -> None:
         with self.database.transaction() as connection:
             cursor = connection.execute(
                 "UPDATE incident_workflows SET status = 'investigating', updated_at = ? "
@@ -109,10 +109,31 @@ class IncidentRepository:
             if cursor.rowcount != 1:
                 raise ValueError("Este incidente já está em processamento ou a tentativa mudou.")
             connection.execute(
-                "INSERT INTO agent_sessions (session_id, run_id, status, started_at, active_since) "
-                "VALUES (?, ?, 'running', ?, ?)",
-                (session_id, run_id, _now(), _now()),
+                "INSERT INTO agent_sessions (session_id, run_id, status, started_at, active_since, selected_model) "
+                "VALUES (?, ?, 'running', ?, ?, ?)",
+                (session_id, run_id, _now(), _now(), selected_model),
             )
+
+    def session_model(self, session_id: str) -> str | None:
+        with self.database.transaction() as connection:
+            row = connection.execute(
+                "SELECT selected_model FROM agent_sessions WHERE session_id = ?", (session_id,),
+            ).fetchone()
+        if row is None:
+            raise ValueError("A investigação não foi encontrada.")
+        return row["selected_model"]
+
+    def set_legacy_session_model(self, session_id: str, selected_model: str) -> None:
+        with self.database.transaction() as connection:
+            connection.execute(
+                "UPDATE agent_sessions SET selected_model = ? WHERE session_id = ? AND selected_model IS NULL",
+                (selected_model, session_id),
+            )
+            row = connection.execute(
+                "SELECT selected_model FROM agent_sessions WHERE session_id = ?", (session_id,),
+            ).fetchone()
+            if row is None or row["selected_model"] != selected_model:
+                raise ValueError("A investigação já foi associada a outro modelo. Atualiza a página.")
 
     def append_step(self, session_id: str, agent: str, kind: str, message: str) -> None:
         with self.database.transaction() as connection:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from datetime import datetime, timezone
 from importlib.resources import files
 from pathlib import Path
@@ -18,6 +19,7 @@ from data_quality_agent.evaluation.models import (
     EvaluationCase,
     EvaluationCaseResult,
     EvaluationCheck,
+    EvaluationComparison,
     EvaluationReport,
 )
 from data_quality_agent.harness.specialists import SpecialistReport
@@ -54,6 +56,7 @@ def evaluate_cases(
     scenario_ids: Iterable[str] | None = None,
     split: Literal["all", "development", "held_out"] = "all",
     workdir: str | Path | None = None,
+    stop_on_error: bool = False,
 ) -> EvaluationReport:
     if with_agents and model is None:
         raise ValueError("An agent model is required when agent evaluation is enabled.")
@@ -74,11 +77,16 @@ def evaluate_cases(
     started_at = datetime.now(timezone.utc)
     if workdir is None:
         with TemporaryDirectory(prefix="data-quality-eval-") as temporary:
-            results = _evaluate(cases, Path(temporary), with_agents=with_agents, model=model, retain=False)
+            results = _evaluate(
+                cases, Path(temporary), with_agents=with_agents, model=model, retain=False,
+                stop_on_error=stop_on_error,
+            )
     else:
         root = Path(workdir) / f"evaluation-{uuid4().hex}"
         root.mkdir(parents=True, exist_ok=False)
-        results = _evaluate(cases, root, with_agents=with_agents, model=model, retain=True)
+        results = _evaluate(
+            cases, root, with_agents=with_agents, model=model, retain=True, stop_on_error=stop_on_error,
+        )
     return EvaluationReport(
         mode="agents" if with_agents else "deterministic",
         split=split,
@@ -91,6 +99,35 @@ def evaluate_cases(
     )
 
 
+def evaluate_comparison(
+    models: list[str], *, scenario_ids: Iterable[str] | None = None,
+    split: Literal["all", "development", "held_out"] = "all", workdir: str | Path | None = None,
+) -> EvaluationComparison:
+    if not 1 <= len(models) <= 3 or len(set(models)) != len(models):
+        raise ValueError("Seleciona entre um e três modelos distintos.")
+    started = datetime.now(timezone.utc)
+    reports: list[EvaluationReport] = []
+    error = None
+    for model in models:
+        try:
+            report = evaluate_cases(
+                with_agents=True, model=model, scenario_ids=scenario_ids, split=split,
+                workdir=workdir, stop_on_error=True,
+            )
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            error = f"{model}: {exc}"
+            break
+        reports.append(report)
+        failed_execution = next((result for result in report.results if result.error_type), None)
+        if failed_execution is not None:
+            error = f"{model} · {failed_execution.scenario_id}: {failed_execution.error_message or failed_execution.error_type}"
+            break
+    return EvaluationComparison(
+        requested_models=models, started_at=started, finished_at=datetime.now(timezone.utc),
+        reports=reports, error=error,
+    )
+
+
 def _evaluate(
     cases: list[EvaluationCase],
     workdir: Path,
@@ -98,6 +135,7 @@ def _evaluate(
     with_agents: bool,
     model: Model | str | None,
     retain: bool,
+    stop_on_error: bool,
 ) -> list[EvaluationCaseResult]:
     results = []
     for case in cases:
@@ -109,6 +147,7 @@ def _evaluate(
         scenario_path = SCENARIOS_DIR / case.scenario_file
         control_database = str(service.database.path.resolve()) if retain else None
         error_type = None
+        error_message = None
         try:
             run = service.run(scenario_path, agent_model=model if with_agents and case.agent else None)
             if with_agents and run.incident is not None:
@@ -118,18 +157,22 @@ def _evaluate(
             run_id = run.run_id
         except AgentExecutionError as error:
             error_type = type(error).__name__
+            error_message = str(error)
             run_id = error.run_id
             run = service.runs.get_run(run_id)
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, sqlite3.Error) as error:
             checks = [EvaluationCheck(
                 name="execution", passed=False, expected="run completed", actual=type(error).__name__,
             )]
             results.append(EvaluationCaseResult(
                 scenario_id=case.scenario_id, passed=False, run_id=None, checks=checks,
                 error_type=type(error).__name__,
+                error_message=str(error),
                 duration_ms=(perf_counter() - started) * 1000, control_database=control_database,
                 model_calls=TelemetryRepository(service.database).list_calls(),
             ))
+            if stop_on_error:
+                break
             continue
 
         if run is None:
@@ -139,9 +182,12 @@ def _evaluate(
             results.append(EvaluationCaseResult(
                 scenario_id=case.scenario_id, passed=False, run_id=run_id, checks=checks,
                 error_type=error_type,
+                error_message=error_message,
                 duration_ms=(perf_counter() - started) * 1000, control_database=control_database,
                 model_calls=TelemetryRepository(service.database).list_calls(),
             ))
+            if stop_on_error:
+                break
             continue
 
         checks = [
@@ -177,9 +223,12 @@ def _evaluate(
         results.append(EvaluationCaseResult(
             scenario_id=case.scenario_id, passed=case_passed, run_id=run_id,
             checks=checks, error_type=error_type,
+            error_message=error_message,
             duration_ms=(perf_counter() - started) * 1000, control_database=control_database,
             model_calls=TelemetryRepository(service.database).list_calls(),
         ))
+        if stop_on_error and error_type:
+            break
     return results
 
 

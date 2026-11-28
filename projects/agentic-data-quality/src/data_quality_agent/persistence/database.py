@@ -288,6 +288,10 @@ MIGRATIONS: list[str] = [
     ALTER TABLE incident_memories ADD COLUMN invalidation_source_ref TEXT;
     ALTER TABLE incident_memories ADD COLUMN invalidation_run_id TEXT REFERENCES pipeline_runs (run_id);
     """,
+    # 12: preserve the selected model across investigation continuations.
+    """
+    ALTER TABLE agent_sessions ADD COLUMN selected_model TEXT;
+    """,
 ]
 
 

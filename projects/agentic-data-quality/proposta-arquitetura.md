@@ -130,7 +130,7 @@ Um parecer do modelo não substitui esse controlo.
 
 Estão implementados a ingestão, transformação, gate, destino, persistência,
 tools locais, MCP, orquestração PydanticAI, ações limitadas, aprovações locais,
-memória, UI e avaliação determinística. A resolução continua condicionada a
+memória, UI e avaliação estruturada de agentes. A resolução continua condicionada a
 verificação em código. A identidade nas aprovações não é autenticada; a
 avaliação semântica é estruturada por categorias, não avalia a qualidade do
 texto livre; e a retoma usa contexto reconstruído, sem restaurar o estado
@@ -184,7 +184,7 @@ flowchart TB
 | Agentes e tools | Orquestrador e Investigation/Remediation com contratos Pydantic, gateway comum, catálogo allowlist, pinning MCP e auditoria. |
 | Ações e aprovações | Retry e quarentena correm em segundo plano; a mesma sessão lógica fica em espera e retoma com o resultado. O limite é de três ações por sessão e a quarentena acumulada respeita a fração do lote inicial. A fila é local ao processo; se este parar, a retoma é manual. Os nomes de solicitante/decisor não são autenticados. |
 | Retoma | Ações interrompidas reutilizam a chave de execução; investigações antigas são encerradas e reiniciadas com até 4.000 caracteres de contexto reconstruído, não com o estado completo da equipa. |
-| Avaliação | Casos determinísticos, checks tipados de causa/evidência/incerteza e trajetória, divididos em `development` e `held_out`; qualidade do texto livre e comparação ampla de modelos ficam pendentes. |
+| Avaliação | Casos com checks tipados de causa/evidência/incerteza e trajetória, divididos em `development` e `held_out`, com comparação de até três modelos; qualidade do texto livre e comparação mais ampla ficam pendentes. |
 | UI e observabilidade | Streamlit, eventos/logs persistidos, histórico, telemetria e interface local para aprovações. |
 
 ### Organização de código pretendida

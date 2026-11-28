@@ -9,7 +9,7 @@ from pathlib import Path
 import streamlit as st
 
 from data_quality_agent.corrections import MAX_BATCH_BYTES, parse_corrected_batch
-from data_quality_agent.harness.model import configured_model
+from data_quality_agent.harness.model import configured_model, validate_model_name
 from data_quality_agent.harness.policies import PolicyDenied
 from data_quality_agent.harness.team import AgentExecutionError
 from data_quality_agent.persistence.memory import MemoryRepository
@@ -18,7 +18,7 @@ from data_quality_agent.simulator.engine import SCENARIOS_DIR, load_scenario
 from data_quality_agent.simulator.models import PipelineEvent, Scenario
 from data_quality_agent.ui.components import (
     NEXT_SELECTION_KEY, SELECTED_KEY, apply_theme, continuation_trackers, render_data,
-    render_history, render_live, render_result_details, render_run,
+    render_activity_monitor, render_history, render_live, render_result_details, render_run, select_model,
 )
 from data_quality_agent.ui.evaluations import render_evaluations
 from data_quality_agent.ui.incidents import render_incident
@@ -39,7 +39,7 @@ def load_scenarios() -> dict[str, tuple[Path, Scenario]]:
 
 
 def execute_run(
-    scenario: Scenario, service: PipelineService, run_agents: bool, payload: str | None = None,
+    scenario: Scenario, service: PipelineService, model_name: str, payload: str | None = None,
 ) -> None:
     placeholder = st.empty()
     tracker = RunTracker()
@@ -49,25 +49,26 @@ def execute_run(
         render_live(placeholder, tracker, scenario.scenario_id, service=service)
 
     try:
+        model_name = validate_model_name(model_name)
         records = parse_corrected_batch(payload) if payload is not None else None
         result = service.run(
             scenario, input_records=records, on_event=on_event,
-            agent_model=configured_model() if run_agents else None,
         )
-    except AgentExecutionError as error:
-        st.session_state["execution_error"] = str(error)
-        st.session_state[NEXT_SELECTION_KEY] = error.run_id
-        st.rerun()
-        return
     except (OSError, ValueError) as error:
         st.error(f"A execução não terminou: {error}")
         return
     st.session_state[NEXT_SELECTION_KEY] = result.run_id
+    if result.incident is not None:
+        try:
+            service.analyze(result.run_id, configured_model(model_name), on_event=on_event)
+        except (AgentExecutionError, OSError, ValueError) as error:
+            st.session_state["execution_error"] = f"Não foi possível concluir a investigação automática: {error}"
     st.rerun()
 
 
-def _new_run(service: PipelineService, run_agents: bool, *, expanded: bool) -> None:
+def _new_run(service: PipelineService, *, expanded: bool) -> None:
     with st.expander("Iniciar execução", expanded=expanded):
+        model_name = select_model(key="execution")
         mode = st.radio(
             "Origem dos dados", ["Cenário de exemplo", "Lote próprio"], horizontal=True, key="input_mode",
         )
@@ -107,7 +108,7 @@ def _new_run(service: PipelineService, run_agents: bool, *, expanded: bool) -> N
                 except UnicodeError:
                     st.error("O ficheiro deve estar codificado em UTF-8.")
                     return
-            execute_run(scenario, service, run_agents, payload)
+            execute_run(scenario, service, model_name, payload)
 
 
 def _memory(service: PipelineService, pipeline_id: str) -> None:
@@ -159,10 +160,10 @@ def _memory(service: PipelineService, pipeline_id: str) -> None:
                             st.rerun()
 
 
-def _executions(service: PipelineService, run_agents: bool) -> None:
+def _executions(service: PipelineService) -> None:
     groups = group_runs(service.runs.list_runs(limit=None), service.actions.list_actions())
-    _new_run(service, run_agents, expanded=not groups)
-    history, detail = st.columns([1, 3], gap="large")
+    _new_run(service, expanded=not groups)
+    history, detail = st.columns([1.25, 3], gap="medium")
     with history:
         with st.container(border=True):
             render_history(groups)
@@ -173,6 +174,7 @@ def _executions(service: PipelineService, run_agents: bool) -> None:
         selected_id = st.session_state.get(SELECTED_KEY, groups[0].primary.run_id)
         group = next(group for group in groups if group.primary.run_id == selected_id)
         summary = group.primary
+        render_activity_monitor(service, group)
         if summary.status == "running":
             st.warning(
                 "Esta execução ainda não tem resultado final: pode estar em curso ou ter sido interrompida. "
@@ -180,7 +182,7 @@ def _executions(service: PipelineService, run_agents: bool) -> None:
             )
             render_live(
                 st.empty(), RunTracker.from_events(service.runs.get_events(selected_id)), summary.scenario_id,
-                service=service,
+                service=service, show_graph=False,
             )
             render_group_logs(service, group, key=selected_id)
             return
@@ -190,6 +192,7 @@ def _executions(service: PipelineService, run_agents: bool) -> None:
             return
         render_run(
             result, summary, continuations=continuation_trackers(service, group), current=group.latest,
+            show_graph=False,
         )
         intervention, agents, logs, data, memory = st.tabs([
             "Intervenção", "Agentes e tokens", "Logs e auditoria", "Dados e regras", "Memória",
@@ -198,7 +201,7 @@ def _executions(service: PipelineService, run_agents: bool) -> None:
             if service.incidents.get_for_run(selected_id) is None:
                 st.success("Sem incidente. A qualidade passou e a entrega foi verificada.")
             else:
-                render_incident(service, result, run_agents)
+                render_incident(service, result)
         with agents:
             st.caption(
                 "Consumo por tentativa. As continuações da mesma investigação podem ter pedidos "
@@ -249,10 +252,7 @@ def main() -> None:
             "Área de trabalho", ["Execuções", "Avaliação", "Observabilidade"], key="workspace_page",
         )
         st.divider()
-        run_agents = st.checkbox(
-            "Investigar incidentes com agentes (OpenAI)", value=False, key="run_agents",
-            help="Usa OPENAI_MODEL e OPENAI_API_KEY do ambiente; os lotes não são enviados aos agentes.",
-        )
+        st.caption("Incidentes são investigados automaticamente com agentes (OpenAI).")
         st.caption("Tokens de entrada/saída e modelos utilizados. Sem custos monetários.")
         st.button("Atualizar", key="refresh_workspace", width="stretch")
         if st.button("Clean", key="clean_workspace", width="stretch"):
@@ -272,7 +272,7 @@ def main() -> None:
                 st.session_state.pop("confirm_clean", None)
                 st.rerun()
     st.title("Data Quality Studio")
-    st.caption("Executa, investiga e valida — dos dados à evidência, num único espaço.")
+    st.caption("Acompanha cada etapa, dos dados à investigação e à entrega verificada.")
     if "execution_error" in st.session_state:
         st.error(st.session_state.pop("execution_error"))
     try:
@@ -285,7 +285,7 @@ def main() -> None:
     elif page == "Observabilidade":
         render_observability(service)
     else:
-        _executions(service, run_agents)
+        _executions(service)
 
 
 main()

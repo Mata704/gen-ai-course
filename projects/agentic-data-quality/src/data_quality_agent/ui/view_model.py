@@ -50,7 +50,7 @@ STEP_STATE_LABELS = {
     StepState.SUCCEEDED: "Concluída",
     StepState.FAILED: "Falhou",
     StepState.SKIPPED: "Ignorada",
-    StepState.WAITING: "A aguardar agentes",
+    StepState.WAITING: "A aguardar",
 }
 
 RUN_BADGES = {

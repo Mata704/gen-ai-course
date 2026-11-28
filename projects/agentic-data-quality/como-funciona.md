@@ -359,12 +359,12 @@ regras originais, sem repetir as falhas sintéticas.
 | Fase | O que vamos construir | Estado |
 |---|---|---|
 | 1. Fundação e simulador | Projeto UV, ingestão JSON, transformação, bloco de qualidade e carregamento SQLite. | **Implementação inicial disponível**, com ponto de intervenção pendente. |
-| 2. Persistência e avaliação | Guardar execuções, incidentes e contexto bloqueado; criar casos de avaliação reproduzíveis. | **Persistência e casos versionados disponíveis**, com avaliação determinística e verificação opcional de trajetórias dos agentes. |
+| 2. Persistência e avaliação | Guardar execuções, incidentes e contexto bloqueado; criar casos de avaliação reproduzíveis. | **Persistência e casos versionados disponíveis**, com verificação dos resultados determinísticos e das trajetórias dos agentes. |
 | 3. Ferramentas e runbooks | Disponibilizar consultas, procedimentos e ações simuladas verificáveis. | **Consultas, runbooks e duas ações automáticas disponíveis.** |
 | 4. Agentes | Criar o orquestrador e os sub-agents especialistas com PydanticAI. | **Disponíveis**, com o harness em `harness/` (um ficheiro por agente), tools filtradas, outputs tipados e verificação de evidências. |
 | 5. Segurança e retoma | Aplicar permissões, aprovações, registo de decisões e recuperação após interrupções. | **Allowlist, políticas, aprovações de disposições/thresholds e retoma idempotente disponíveis**; autenticação real por fazer. |
 | 6. MCP e memória | Integrar ferramentas MCP locais e memória com origem e validade. | **Servidor MCP e memória por pipeline com proveniência/expiração disponíveis.** |
-| 7. Interface e avaliação completa | Interface Streamlit para iniciar, escolher cenários e ver logs e métricas; testar o fluxo de ponta a ponta. | **Interface e avaliação estruturada disponíveis**, com casos de desenvolvimento e regressão reservada; comparação ampla entre modelos e avaliação da qualidade do texto livre por fazer. |
+| 7. Interface e avaliação completa | Interface Streamlit para iniciar, escolher cenários e ver logs e métricas; testar o fluxo de ponta a ponta. | **Interface e avaliação estruturada disponíveis**, com comparação de até três modelos, casos de desenvolvimento e regressão reservada; avaliação da qualidade do texto livre por fazer. |
 
 As fases serão validadas com testes à medida que forem construídas. A descrição
 mais técnica está na [proposta de arquitetura](proposta-arquitetura.md).

@@ -11,7 +11,7 @@ from data_quality_agent.harness.policies import PolicyDenied
 from data_quality_agent.service import PipelineService
 from data_quality_agent.simulator.events import EventListener
 from data_quality_agent.simulator.models import PipelineEvent, PipelineRun, PipelineStatus, RuleKind
-from data_quality_agent.ui.components import NEXT_SELECTION_KEY, render_live
+from data_quality_agent.ui.components import NEXT_SELECTION_KEY, render_live, select_model
 from data_quality_agent.ui.view_model import RunTracker
 
 
@@ -238,14 +238,14 @@ def _render_rule_approvals(service: PipelineService, incident_id: str, pipeline_
                         st.rerun()
 
 
-def render_incident(service: PipelineService, result: PipelineRun, run_agents: bool) -> None:
+def render_incident(service: PipelineService, result: PipelineRun) -> None:
     incident = service.incidents.get_for_run(result.run_id)
     if incident is None:
         return
     st.markdown("#### Centro de intervenção")
     st.caption(f"Incidente `{incident.incident_id}` · estado `{incident.status}`")
     st.caption(
-        "Corrige o lote, inicia uma investigação ou acompanha pedidos de aprovação. "
+        "Corrige o lote, acompanha a investigação ou os pedidos de aprovação. "
         "Solicitante e decisor devem ser diferentes; a confirmação por checkbox não autentica identidades."
     )
     attempts = service.incidents.list_attempts(incident.incident_id)
@@ -270,6 +270,25 @@ def render_incident(service: PipelineService, result: PipelineRun, run_agents: b
         return
 
     completed_action_session = service.incidents.waiting_session_for_result(incident.incident_id, latest.run_id)
+    sessions = [
+        session for attempt in attempts for session in service.incidents.list_sessions(attempt.run_id)
+    ]
+    retained_model = (
+        service.incidents.session_model(completed_action_session) if completed_action_session else
+        sessions[-1].selected_model if sessions and sessions[-1].error ==
+        "Investigation interrupted; explicitly resumed by an operator." else None
+    )
+    if retained_model:
+        st.caption(f"Modelo da investigação em retoma: `{retained_model.removeprefix('openai:')}`")
+        model_name = retained_model.removeprefix("openai:")
+    else:
+        model_name = select_model(
+            key=f"incident_{incident.incident_id}",
+            require_choice=completed_action_session is not None or (
+                bool(sessions) and sessions[-1].error ==
+                "Investigation interrupted; explicitly resumed by an operator."
+            ),
+        )
     if (
         incident.status == "waiting_for_action" and completed_action_session is not None
         and not any(service.is_action_in_flight(action.action_id)
@@ -277,7 +296,7 @@ def render_incident(service: PipelineService, result: PipelineRun, run_agents: b
     ):
         if st.button("Retomar análise após ação concluída", key=f"resume_result_{incident.incident_id}"):
             try:
-                service.analyze(latest.run_id, configured_model())
+                service.analyze(latest.run_id, configured_model(model_name))
             except (AgentExecutionError, OSError, ValueError) as error:
                 st.error(str(error))
             else:
@@ -301,10 +320,10 @@ def render_incident(service: PipelineService, result: PipelineRun, run_agents: b
         st.success("Incidente resolvido: o lote passou nas regras e o carregamento foi verificado.")
         return
 
-    if st.button("Investigar com agentes", disabled=busy, key=f"analyze_{incident.incident_id}"):
+    if st.button("Iniciar ou repetir investigação", disabled=busy, key=f"analyze_{incident.incident_id}"):
         try:
             service.analyze(
-                latest.run_id, configured_model(),
+                latest.run_id, configured_model(model_name),
                 on_event=_progress(service, "Investigação do incidente", latest.events),
             )
         except AgentExecutionError as error:
@@ -346,7 +365,7 @@ def render_incident(service: PipelineService, result: PipelineRun, run_agents: b
             payload = uploaded.getvalue().decode("utf-8-sig")
         corrected = service.correct(
             latest.run_id, payload, reason,
-            agent_model=configured_model() if run_agents else None,
+            agent_model=configured_model(model_name),
             on_event=_progress(service, "Correção do incidente"),
         )
     except AgentExecutionError as error:

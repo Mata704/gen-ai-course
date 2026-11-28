@@ -730,3 +730,49 @@ def test_stale_investigation_restarts_with_persisted_checkpoint_context(tmp_path
     assert [session.status for session in sessions] == ["failed", "completed"]
     assert len(contexts) == 1
     assert "Persisted diagnosis checkpoint." in contexts[0]
+
+
+def test_stale_investigation_keeps_its_selected_model_after_restart(tmp_path: Path, monkeypatch) -> None:
+    from data_quality_agent.harness.team import AgentTeam
+
+    path = tmp_path / "history.sqlite3"
+    service = PipelineService(path)
+    failed = service.run(SCENARIOS_DIR / "quality_issues.json")
+    service.incidents.start_session("interrupted-model", failed.run_id, "openai:gpt-4.1")
+    with service.database.transaction() as connection:
+        connection.execute("UPDATE agent_sessions SET active_since = '2000-01-01T00:00:00+00:00'")
+    service = PipelineService(path)
+    service.recover_stale_investigation(failed.run_id)
+    with pytest.raises(ValueError, match="modelo original"):
+        service.analyze(failed.run_id, "openai:gpt-4.1-nano")
+
+    original_init = AgentTeam.__init__
+    observed = []
+
+    def fake_init(self, model, *args, **kwargs):
+        observed.append(model)
+        original_init(self, scripted_model(), *args, **kwargs)
+
+    monkeypatch.setattr(AgentTeam, "__init__", fake_init)
+    service.analyze(failed.run_id, "openai:gpt-4.1")
+    assert observed == ["openai:gpt-4.1"]
+    assert [session.selected_model for session in service.incidents.list_sessions(failed.run_id)] == [
+        "openai:gpt-4.1", "openai:gpt-4.1",
+    ]
+
+
+def test_action_resume_rejects_a_different_model(tmp_path: Path) -> None:
+    service = PipelineService(tmp_path / "history.sqlite3")
+    failed = service.run(SCENARIOS_DIR / "quality_issues.json")
+    service.incidents.start_session("waiting-model", failed.run_id, "openai:gpt-4.1")
+    action_id = service.actions.claim(
+        failed.run_id, failed.run_id, "quarantine_failed_records", "remediation", session_id="waiting-model",
+    )
+    service.actions.complete(action_id, result_run_id=failed.run_id, detail="completed")
+    with service.database.transaction() as connection:
+        connection.execute("UPDATE agent_sessions SET status = 'waiting' WHERE session_id = 'waiting-model'")
+        connection.execute("UPDATE incident_workflows SET status = 'waiting_for_action'")
+    service = PipelineService(service.database.path)
+    with pytest.raises(ValueError, match="modelo original"):
+        service.analyze(failed.run_id, "openai:gpt-4.1-nano")
+    assert service.incidents.session_model("waiting-model") == "openai:gpt-4.1"

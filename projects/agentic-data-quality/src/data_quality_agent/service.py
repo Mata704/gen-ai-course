@@ -647,9 +647,23 @@ class PipelineService:
             raise ValueError("A ação concluída não corresponde à sessão em espera.")
         session_id = _resume_session_id or waiting_session
         if session_id is None:
+            sessions = [
+                session for attempt in self.incidents.list_attempts(incident.incident_id)
+                for session in self.incidents.list_sessions(attempt.run_id)
+            ]
+            if sessions and sessions[-1].error == "Investigation interrupted; explicitly resumed by an operator.":
+                selected = sessions[-1].selected_model
+                if selected is not None and (not isinstance(model, str) or model != selected):
+                    raise ValueError("A retoma deve usar o modelo original da investigação.")
             session_id = str(uuid4())
-            self.incidents.start_session(session_id, run_id)
+            self.incidents.start_session(session_id, run_id, model if isinstance(model, str) else None)
         else:
+            selected = self.incidents.session_model(session_id)
+            if selected is not None:
+                if not isinstance(model, str) or selected != model:
+                    raise ValueError("A retoma deve usar o modelo original da investigação.")
+            elif isinstance(model, str):
+                self.incidents.set_legacy_session_model(session_id, model)
             self.incidents.resume_session(session_id, incident.incident_id, run_id)
         session_actions = [
             action for action in self.actions.list_actions(incident.incident_id) if action.session_id == session_id

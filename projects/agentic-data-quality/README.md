@@ -9,7 +9,7 @@ depois de a execução terminar.
 ## Estado e limites
 
 O simulador, persistência, agentes, tools locais/MCP, memória, aprovações locais,
-interface e avaliação determinística estão implementados. A avaliação
+interface e avaliação estruturada de agentes e modelos estão implementados. A avaliação
 estruturada não verifica a semântica completa do texto livre, e a retoma não
 restaura todo o estado volátil da equipa. Consulte o [registo de progresso](progresso.md)
 para o estado por marco e a [proposta de arquitetura](proposta-arquitetura.md)
@@ -157,18 +157,24 @@ memória curta com evidência e validade.
 
 ## Agentes PydanticAI
 
-Os agentes usam a mesma configuração OpenAI do curso: `OPENAI_API_KEY` e
-`OPENAI_MODEL` no ambiente ou num `.env` local (o do projeto ou o do
-repositório). O modelo predefinido é `gpt-4.1-mini`. Nunca coloques uma chave
-nos ficheiros versionados.
+Os agentes usam `OPENAI_API_KEY` no ambiente ou num `.env` local (o do projeto
+ou o do repositório). Escolhe o modelo na interface ou com `--model` no CLI;
+`OPENAI_MODEL` já não é usado. O modelo predefinido é `gpt-4.1-mini`; também
+podes escolher `gpt-4.1`, `gpt-4.1-nano` ou indicar outro identificador OpenAI.
+A disponibilidade depende da conta. Nunca coloques uma chave nos ficheiros versionados.
 
 ```powershell
-uv run --locked data-quality-sim --agents --scenario .\src\data_quality_agent\simulator\scenarios\quality_issues.json
+uv run --locked data-quality-sim --agents --model gpt-4.1-mini --scenario .\src\data_quality_agent\simulator\scenarios\quality_issues.json
 ```
 
-No Streamlit, ativa **Investigar incidentes com agentes (OpenAI)** antes de
-executar, ou usa **Investigar com agentes** num incidente existente. A opção
-está desligada por omissão para continuar a permitir simulações sem API.
+No Streamlit, os incidentes são investigados automaticamente com agentes.
+É necessária `OPENAI_API_KEY`; sem ela, a execução fica guardada e a interface
+apresenta o erro, permitindo iniciar a investigação depois de configurar a chave.
+Execuções sem incidentes não precisam de chamadas ao modelo. A submissão de
+uma correção também requer a chave para analisar e verificar a nova tentativa.
+O modelo da sessão fica guardado e é mantido quando retry ou quarentena retomam
+a mesma investigação. Para sessões antigas sem modelo guardado, é necessário
+selecioná-lo explicitamente na retoma.
 As chamadas enviam ao OpenAI o resumo do incidente e os resultados das tools:
 regras, contagens, posições de linhas, perfis de colunas, logs e informação
 da plataforma da origem. **Os registos do lote nunca são enviados aos
@@ -349,7 +355,7 @@ correção. Se passar, é carregado e verificado por leitura. Com agentes
 ativados ou não, a confirmação da recuperação é determinística.
 
 Um lote já carregado não pode ser novamente entregue como correção. Se a
-investigação falhar após a entrega, usa **Investigar com agentes** para repetir
+investigação falhar após a entrega, usa **Iniciar ou repetir investigação** para repetir
 apenas a verificação. Correções simultâneas ou baseadas numa tentativa
 desatualizada são recusadas. Não existe, ainda, recuperação automática de um
 processo interrompido.
@@ -490,6 +496,11 @@ negócio do serviço para a apresentação.
   automáticas de retry/quarentena não criam outra entrada: os seus blocos
   continuam o grafo depois da intervenção do agente. Correções manuais
   continuam a ser entradas independentes.
+- **Acompanhar processo:** estado atual, percurso da execução, passos recentes
+  dos agentes e logs recentes da tentativa atual. Enquanto a execução ou a
+  investigação está ativa, o painel consulta o estado a cada três segundos;
+  para alterações externas em estados parados, usa **Atualizar**. Um worker
+  que não seja reconhecido neste processo não é apresentado como confirmado.
 - **Intervenção:** submissão de correções, investigação com agentes, retoma
   de sessões/ações interrompidas, quarentena, pedidos e decisões de aprovação
   de linhas e de thresholds. As mesmas políticas continuam a ser aplicadas.
@@ -506,9 +517,9 @@ negócio do serviço para a apresentação.
   a consulta de notas expiradas ou invalidadas. A UI permite invalidar uma
   nota com responsável declarado e motivo, mas não permite criar notas.
   Dados e métricas das tentativas automáticas também ficam em secções expansíveis.
-- **Avaliação:** seleção de casos, execução determinística ou com agentes,
-  taxa de aprovação, esperado versus observado, duração, tokens e logs por
-  caso. Relatórios ficam na base de controlo; os SQLite dos casos ficam numa
+- **Avaliação:** seleção de casos e de um a três modelos, com agentes; compara
+  aprovação, verificações, duração, tokens e logs por caso. Relatórios ficam
+  na base de controlo; os SQLite dos casos ficam numa
   subpasta `evaluations/`, separados dos dados operacionais.
 - **Observabilidade:** totais por modelo de todas as execuções da base de
   controlo e acesso aos logs das execuções selecionadas. O consumo de avaliações
@@ -555,35 +566,35 @@ e também guardados em `events` no resultado JSON do CLI.
 
 ## Avaliação
 
-Executa os seis cenários versionados sem chamar modelos. Por omissão, corre os
-conjuntos de desenvolvimento e de regressão reservada:
+Executa os seis cenários versionados com agentes, usando por omissão
+`gpt-4.1-mini` e ambos os conjuntos de desenvolvimento e regressão reservada:
 
 ```powershell
 uv run --locked data-quality-eval
-uv run --locked data-quality-eval --split development
-uv run --locked data-quality-eval --split held_out
+uv run --locked data-quality-eval --split development --model gpt-4.1-mini
+uv run --locked data-quality-eval --split held_out --model gpt-4.1-mini --model gpt-4.1
 ```
 
-O modo padrão verifica estados de pipeline e de qualidade, achados obrigatórios
-e quantidade entregue. Para avaliar também as decisões e a trajetória dos
-agentes, ativa o modelo configurado no `.env` ou no ambiente:
+Cada modelo é executado nos mesmos cenários e em bases isoladas. Escolhe um a
+três modelos, repetindo `--model`; podes indicar um identificador personalizado.
+A comparação para num erro de execução, conservando os resultados já obtidos.
+Uma verificação reprovada não interrompe os restantes casos ou modelos.
 
 ```powershell
-uv run --locked data-quality-eval --agents
-uv run --locked data-quality-eval --agents --scenario orders-source-unavailable
+uv run --locked data-quality-eval --model gpt-4.1-nano --scenario orders-source-unavailable
 ```
 
-O modo `--agents` verifica também o código de causa, as tools citadas como
+Além dos estados e quantidades, a avaliação verifica o código de causa, as tools citadas como
 evidência, os códigos de incerteza, os pedidos de ação (incluindo os bloqueados),
 o estado do incidente, os papéis e a quantidade entregue. Estes checks
 estruturados avaliam categorias e trajetória, não a qualidade linguística do
 texto livre; não usam um LLM como juiz. Mantém o conjunto `held_out` reservado
-ao testar alterações a prompts e tools. O modo `--agents` faz chamadas ao
+ao testar alterações a prompts e tools. A avaliação faz chamadas ao
 modelo e pode ter custos; o nome configurado fica no relatório.
 Usa `--output .\runs\evaluation.json` para guardar o relatório JSON, e
 `--workdir .\runs\evaluation` para preservar as bases SQLite de cada caso.
 O comando termina com código 0 se todos os casos passarem, 1 se houver casos
-reprovados e 2 se a avaliação não puder ser executada.
+reprovados e 2 se a avaliação for interrompida ou não puder ser executada.
 Os relatórios também incluem duração por caso e telemetria dos modelos, mesmo
 quando os SQLite temporários não são conservados. As avaliações iniciadas no
 CLI devolvem o relatório; as iniciadas na UI são guardadas no histórico da UI.

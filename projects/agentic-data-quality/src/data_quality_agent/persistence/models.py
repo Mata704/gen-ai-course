@@ -64,6 +64,7 @@ class AgentSession(BaseModel):
     finished_at: datetime | None
     outcome: dict[str, Any] | None
     error: str | None
+    selected_model: str | None = None
 
 
 class AgentStep(BaseModel):

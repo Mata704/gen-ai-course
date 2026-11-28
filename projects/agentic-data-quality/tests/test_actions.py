@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 from data_quality_agent.harness.policies import PolicyDenied, check_retry
-from data_quality_agent.persistence.database import Database
+from data_quality_agent.persistence.database import Database, MIGRATIONS
 from data_quality_agent.service import PipelineService
 from data_quality_agent.simulator.engine import SCENARIOS_DIR
 
@@ -28,7 +28,7 @@ def test_migration_moves_legacy_quarantine_rows_to_failed_records(tmp_path: Path
         old_table = connection.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'quarantined_records'"
         ).fetchone()
-    assert migrated.schema_version == 11
+    assert migrated.schema_version == len(MIGRATIONS)
     assert row["source_run_id"] == "old-run"
     assert row["record_json"] == '{"id":"failed"}'
     assert row["status"] == "held"
