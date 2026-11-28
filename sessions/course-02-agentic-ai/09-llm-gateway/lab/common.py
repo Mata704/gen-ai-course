@@ -12,9 +12,9 @@ HERE = Path(__file__).resolve().parent
 STARTER = HERE.parent / "starter"
 SOLUTIONS = HERE.parents[3] / "private" / "course-02-agentic-ai" / "reference" / "session-09"
 os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")  # keep the terminal quiet
-SMALL = os.getenv("OPENAI_MODEL_SMALL", "gpt-4.1-nano")
+SMALL = os.getenv("OPENAI_MODEL_SMALL", "gpt-5.4-nano")
 LARGE = os.getenv("OPENAI_MODEL_LARGE", "gpt-4.1")
-PRICES = {"gpt-4.1": (2.00, 8.00), "gpt-4.1-mini": (0.40, 1.60), "gpt-4.1-nano": (0.10, 0.40)}  # USD per 1M tokens (in, out)
+PRICES = {"gpt-4.1": (2.00, 8.00), "gpt-4.1-mini": (0.40, 1.60), "gpt-5.4-nano": (0.20, 1.25)}  # USD per 1M tokens (in, out)
 BACKUP_MARKUP = 1.25  # provider B: the same strong model in the lab, sold 25% dearer (simulated second provider)
 
 

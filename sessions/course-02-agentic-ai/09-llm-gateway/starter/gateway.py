@@ -34,16 +34,41 @@ from __future__ import annotations
 
 
 def admit(request: dict, usage: dict) -> str:
+    kind = request["kind"]
+    calls = usage["calls_this_minute"]
+    limit = usage["rate_limit"]
+    if kind == "order_status":
+        return "accept"
+    if calls >= limit:
+        return "defer"
+    if kind == "chat" and calls >= limit - 1 and any(
+        waiting_kind in {"faq", "complaint"} for waiting_kind in usage["waiting"]
+    ):
+        return "defer"
     return "accept"
 
 
 def reuse(request: dict, hit: dict) -> bool:
-    return hit["similarity"] >= 0.8
+    cached = hit["request"]
+    if hit["similarity"] < 0.8 or request["kind"] != cached["kind"]:
+        return False
+    if request["context"] != cached["context"]:
+        return False
+    if request["kind"] in {"order_status", "complaint"} and request["customer"] != cached["customer"]:
+        return False
+    return True
 
 
 def route(request: dict) -> str:
-    return "large"
+    return {
+        "faq": "small",
+        "order_status": "none",
+        "complaint": "large",
+        "chat": "small",
+    }[request["kind"]]
 
 
 def on_error(request: dict, model: str, error: str) -> str | None:
+    if model == "large" and error.startswith("503"):
+        return "backup"
     return None
