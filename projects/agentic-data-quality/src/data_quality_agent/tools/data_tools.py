@@ -1,4 +1,4 @@
-"""Local read-only tools over our SQLite history (runs, findings, incidents) and the runbooks.
+"""Local tools over SQLite history, evidence-linked memory and the runbooks.
 
 These tools run in process. External data (contracts, source status, customer master) comes from
 the Orders Platform MCP server instead; both kinds go through the same gateway.
@@ -191,6 +191,26 @@ class DataQualityTools:
             "pipeline_id": memory.pipeline_id,
             "source_ref": memory.source_ref,
             "valid_until": memory.valid_until.isoformat(),
+        }
+
+    def invalidate_incident_memory(
+        self, run_id: str, memory_id: Annotated[int, Field(ge=1)],
+        reason: Annotated[str, Field(min_length=1, max_length=500)],
+        source_ref: Annotated[str, Field(min_length=6, max_length=32)],
+    ) -> dict[str, Any]:
+        """Invalidate a pipeline memory contradicted by a successful current-run evidence tool.
+        Use the numeric ID from memory:<id>, a concise reason and the evidence tool_ref.
+        The record remains in the audit history."""
+        if not reason.strip():
+            raise ToolInputError("An invalidation reason is required.")
+        memory = MemoryRepository(self.runs.database).invalidate_by_agent(
+            memory_id, run_id=run_id, reason=reason, source_ref=source_ref, invalidated_by=self.author,
+        )
+        if memory.invalidated_at is None:
+            raise RuntimeError("The invalidation timestamp was not persisted.")
+        return {
+            "ref": f"memory:{memory.memory_id}", "status": "invalidated",
+            "source_ref": memory.invalidation_source_ref, "invalidated_at": memory.invalidated_at.isoformat(),
         }
 
     # Data quality ----------------------------------------------------------------------------

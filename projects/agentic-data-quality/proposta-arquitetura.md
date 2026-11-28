@@ -430,7 +430,7 @@ apresentados como factos atuais. Escrita, correção, esquecimento e proposta de
 runbook seguem políticas explícitas; procedimento operacional só é publicado
 após revisão humana.
 
-**Implementado (migrações 1 a 9), na base de controlo:** `pipelines` (versionada por hash da definição),
+**Implementado (migrações 1 a 11), na base de controlo:** `pipelines` (versionada por hash da definição),
 `pipeline_runs` (com o caminho do destino de cada execução), `run_stages`,
 `run_events` (gravados ao vivo, modo WAL), `run_records`, `quality_findings`,
 `incidents` e `tool_calls` (auditoria das tools, com a origem `local` ou
@@ -441,8 +441,11 @@ As migrações 5–7 acrescentam ações com chave idempotente para retoma,
 `failed_records`, decisões humanas sobre essas linhas e `incident_memories`
 com proveniência por tool e validade. Uma ação incompleta reutiliza o mesmo
 `run_id` e limpa a entrega parcial antes do replay. Investigation pode escrever
-notas curtas ligadas a evidência; os agentes só consultam memórias não expiradas
-da pipeline atual. Os runbooks são ficheiros versionados, não linhas da base
+notas curtas ligadas a evidência; os agentes só consultam memórias ativas
+da pipeline atual. A migração 11 acrescenta invalidação irreversível com autor
+declarado, data, motivo e, para o agente, tentativa e referência de evidência.
+O código não confirma semanticamente que a evidência contradiz a nota.
+Os runbooks são ficheiros versionados, não linhas da base
 de dados. Há mais dois ficheiros fora destas migrações: o destino
 (`runs/warehouse.sqlite3`, tabela `pipeline_output` com os dados aprovados,
 retirada da base de controlo na migração 3) e a plataforma da origem, só de

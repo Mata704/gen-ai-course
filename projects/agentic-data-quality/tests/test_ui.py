@@ -10,6 +10,7 @@ from data_quality_agent.persistence import Database, RunRepository
 from data_quality_agent.evaluation.storage import EvaluationRepository
 from data_quality_agent.persistence.audit import AuditRepository
 from data_quality_agent.persistence.models import ModelCall
+from data_quality_agent.persistence.memory import MemoryRepository
 from data_quality_agent.persistence.telemetry import TelemetryRepository
 from data_quality_agent.simulator.engine import DATASETS_DIR, SCENARIOS_DIR, PipelineSimulator
 from data_quality_agent.simulator.destination import SQLiteDestination
@@ -257,6 +258,38 @@ def test_rule_change_ui_switches_threshold_before_submission(ui_database: Path) 
     assert not app.exception
     [request] = service.rule_changes.list_for_incident(original.run_id)
     assert (request.attribute, request.proposed_value) == ("maximum_delay_minutes", 0)
+
+
+def test_memory_can_be_invalidated_in_the_ui_and_remains_in_history(ui_database: Path) -> None:
+    service = PipelineService(ui_database)
+    run = service.run(SCENARIOS_DIR / "quality_issues.json")
+    evidence = AuditRepository(service.database).record(
+        agent="investigation", tool="get_run_summary", source="local", arguments={},
+        run_id=run.run_id, outcome="ok", detail="", duration_ms=1,
+    )
+    repository = MemoryRepository(service.database)
+    note = repository.add(
+        run_id=run.run_id, content="The source is unavailable.", source_ref=f"tool:{evidence}",
+        created_by="investigation", valid_days=30,
+    )
+    app = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
+    app.text_input(key=f"memory_author_{note.memory_id}").set_value("Ana")
+    app.button(key=f"submit_memory_{note.memory_id}").click().run()
+    assert any("reason" in error.value for error in app.error)
+    assert repository.get(note.memory_id).invalidated_at is None
+
+    app.text_area(key=f"memory_reason_{note.memory_id}").set_value("The source was available.")
+    app.button(key=f"submit_memory_{note.memory_id}").click().run()
+    assert not app.exception
+    assert repository.get(note.memory_id).invalidated_by == "Ana"
+    assert repository.active_for_pipeline(run.pipeline_id) == []
+    app.selectbox(key=f"memory_scope_{run.pipeline_id}").select("Todas (inclui expiradas e invalidadas)").run()
+    assert not app.exception
+    assert repository.list_for_pipeline(run.pipeline_id)[0].invalidation_reason == "The source was available."
+    frame = next(table.value for table in app.dataframe if "Evidência da invalidação" in table.value.columns)
+    assert frame.iloc[0]["Estado"] == "invalidada"
+    assert frame.iloc[0]["Motivo"] == "The source was available."
+    assert not any(button.key == f"submit_memory_{note.memory_id}" for button in app.button)
 
 
 def test_ui_keeps_quarantine_disposition_subject_to_second_person_approval(ui_database: Path) -> None:

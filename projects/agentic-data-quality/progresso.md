@@ -602,6 +602,11 @@ alteração de regras e validação mais ampla do filtro de dados pessoais.
 
 ### Feito
 
+- Notas da memória podem ser invalidadas por uma pessoa na UI ou por
+  Investigation com referência de evidência da tentativa atual. São excluídas
+  das consultas futuras, mas o histórico guarda a decisão e o motivo; não há
+  validação semântica automática da contradição nem autenticação na UI.
+
 - Os relatórios de Investigation classificam a causa observada e os tipos de
   incerteza com códigos tipados. A avaliação liga tools citadas às chamadas
   auditadas e verifica causas, evidência, incerteza e pedidos de ação,

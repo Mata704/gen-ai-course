@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 
 import streamlit as st
 
 from data_quality_agent.corrections import MAX_BATCH_BYTES, parse_corrected_batch
 from data_quality_agent.harness.model import configured_model
+from data_quality_agent.harness.policies import PolicyDenied
 from data_quality_agent.harness.team import AgentExecutionError
 from data_quality_agent.persistence.memory import MemoryRepository
 from data_quality_agent.service import PipelineService
@@ -111,20 +113,50 @@ def _new_run(service: PipelineService, run_agents: bool, *, expanded: bool) -> N
 def _memory(service: PipelineService, pipeline_id: str) -> None:
     st.markdown("#### Memória da pipeline")
     st.caption(
-        "Consulta de notas guardadas pelo diagnóstico com proveniência e validade. "
-        "A UI não cria nem altera memória fora desse fluxo."
+        "Consulta notas com proveniência e validade. Uma pessoa pode invalidar uma nota com motivo; "
+        "o nome indicado não é autenticado."
     )
-    scope = st.selectbox("Notas", ["Ativas", "Todas (inclui expiradas)"], key=f"memory_scope_{pipeline_id}")
-    memories = MemoryRepository(service.database).list_for_pipeline(pipeline_id, active_only=scope == "Ativas")
+    scope = st.selectbox(
+        "Notas", ["Ativas", "Todas (inclui expiradas e invalidadas)"], key=f"memory_scope_{pipeline_id}",
+    )
+    repository = MemoryRepository(service.database)
+    memories = repository.list_for_pipeline(pipeline_id, active_only=scope == "Ativas")
     if not memories:
         st.info("Não existem notas neste âmbito para esta pipeline.")
     else:
         st.dataframe([
             {
-                "Nota": memory.content, "Origem": memory.source_ref, "Autor": memory.created_by,
+                "ID": memory.memory_id, "Nota": memory.content, "Origem": memory.source_ref,
+                "Autor": memory.created_by,
                 "Criada (UTC)": memory.created_at.isoformat(), "Válida até (UTC)": memory.valid_until.isoformat(),
+                "Estado": (
+                    "invalidada" if memory.invalidated_at else
+                    "expirada" if memory.valid_until <= datetime.now(timezone.utc) else "ativa"
+                ),
+                "Invalidada por": memory.invalidated_by or "",
+                "Tipo": memory.invalidated_by_type or "",
+                "Motivo": memory.invalidation_reason or "",
+                "Evidência da invalidação": memory.invalidation_source_ref or "",
+                "Tentativa da invalidação": memory.invalidation_run_id or "",
+                "Invalidada (UTC)": memory.invalidated_at.isoformat() if memory.invalidated_at else "",
             } for memory in memories
         ], hide_index=True, width="stretch")
+        for memory in memories:
+            if memory.invalidated_at is not None:
+                continue
+            with st.expander(f"Invalidar nota {memory.memory_id}"):
+                with st.form(f"invalidate_memory_{memory.memory_id}"):
+                    author = st.text_input("Nome do responsável", max_chars=100, key=f"memory_author_{memory.memory_id}")
+                    reason = st.text_area("Motivo", max_chars=500, key=f"memory_reason_{memory.memory_id}")
+                    if st.form_submit_button("Invalidar nota", key=f"submit_memory_{memory.memory_id}"):
+                        try:
+                            repository.invalidate_by_user(
+                                memory.memory_id, pipeline_id=pipeline_id, reason=reason, invalidated_by=author,
+                            )
+                        except (PolicyDenied, ValueError) as error:
+                            st.error(str(error))
+                        else:
+                            st.rerun()
 
 
 def _executions(service: PipelineService, run_agents: bool) -> None:

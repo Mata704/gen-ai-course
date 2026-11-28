@@ -161,3 +161,9 @@ class IncidentMemory(BaseModel):
     created_by: str
     created_at: datetime
     valid_until: datetime
+    invalidated_at: datetime | None = None
+    invalidated_by_type: Literal["agent", "user"] | None = None
+    invalidated_by: str | None = None
+    invalidation_reason: str | None = None
+    invalidation_source_ref: str | None = None
+    invalidation_run_id: str | None = None

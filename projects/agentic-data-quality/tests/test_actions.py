@@ -28,7 +28,7 @@ def test_migration_moves_legacy_quarantine_rows_to_failed_records(tmp_path: Path
         old_table = connection.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'quarantined_records'"
         ).fetchone()
-    assert migrated.schema_version == 10
+    assert migrated.schema_version == 11
     assert row["source_run_id"] == "old-run"
     assert row["record_json"] == '{"id":"failed"}'
     assert row["status"] == "held"

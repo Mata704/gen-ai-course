@@ -284,6 +284,17 @@ bloco `remediation` da sua
 - Os agentes podem consultar memória ativa da pipeline. Investigation pode
   guardar uma nota curta apenas com referência a uma tool bem-sucedida e prazo
   (1–365 dias); o código rejeita dados pessoais detetados.
+- Uma pessoa pode invalidar uma nota na interface, indicando nome e motivo.
+  Investigation também pode invalidar uma nota ativa da mesma pipeline quando
+  identificar uma contradição, citando uma tool de evidência bem-sucedida da
+  tentativa atual e explicando o motivo. A nota deixa de ser devolvida em novas
+  consultas, mas fica no histórico com autor declarado, data e motivo; para o
+  agente, ficam também a tentativa e a referência da evidência. A invalidação
+  é irreversível; a mesma nota com a mesma evidência não é reativada.
+  A referência é verificada, mas o código não confirma semanticamente a
+  contradição, e o nome humano não é autenticado.
+- Uma invalidação não apaga uma nota já recebida por um agente em execução nem
+  altera decisões anteriores.
 - O hook de saída mascara e-mails, telefones e NIFs portugueses detetados antes
   de devolver resultados aos agentes. É um filtro por padrões, não um sistema
   completo de deteção de identidade.
@@ -417,7 +428,7 @@ existem para descrever a simulação; a interface marca essas linhas com
 
 | Sub-agent | Tools locais (base local) | Tools MCP (plataforma da origem) |
 |---|---|---|
-| `investigation` | `list_quality_rules`, `get_quality_findings`, `get_batch_profile`, `get_run_summary`, `get_run_logs`, `list_recent_runs`, `compare_with_last_success`, `get_incident`, `find_runbook`, `get_relevant_memory`, `remember_incident_context` | `get_dataset_contract`, `list_schema_changes`, `get_source_status`, `list_upstream_incidents` |
+| `investigation` | `list_quality_rules`, `get_quality_findings`, `get_batch_profile`, `get_run_summary`, `get_run_logs`, `list_recent_runs`, `compare_with_last_success`, `get_incident`, `find_runbook`, `get_relevant_memory`, `remember_incident_context`, `invalidate_incident_memory` | `get_dataset_contract`, `list_schema_changes`, `get_source_status`, `list_upstream_incidents` |
 | `remediation` | `get_incident`, `find_runbook`, `get_relevant_memory`; ações `retry_ingestion` e `quarantine_failed_records` | `get_source_status`, `list_upstream_incidents` |
 
 O orquestrador só tem tools de delegação: recebe um resumo inicial do incidente
@@ -492,7 +503,8 @@ negócio do serviço para a apresentação.
   tentativa automática. Mostra também bloqueios e latência das tools.
 - **Dados e regras / Memória:** consulta e exportação dos lotes, regras
   históricas da execução e memória da pipeline com origem/validade, incluindo
-  a consulta de notas expiradas. A UI não escreve memória fora do fluxo de Investigation.
+  a consulta de notas expiradas ou invalidadas. A UI permite invalidar uma
+  nota com responsável declarado e motivo, mas não permite criar notas.
   Dados e métricas das tentativas automáticas também ficam em secções expansíveis.
 - **Avaliação:** seleção de casos, execução determinística ou com agentes,
   taxa de aprovação, esperado versus observado, duração, tokens e logs por

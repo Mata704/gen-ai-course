@@ -388,7 +388,11 @@ A nova tentativa volta a passar pelo gate. A interface
 também permite retomar ações ou investigações interrompidas e criar pedidos de
 aprovação de disposição de linhas ou alteração dos thresholds permitidos.
 Durante a investigação, os especialistas consultam memória ativa da pipeline e
-podem guardar notas com evidência/validade.
+Investigation pode guardar notas com evidência/validade. Uma pessoa pode
+invalidar uma nota pela interface; Investigation também pode invalidar uma
+nota ativa que considere contrariada por evidência da tentativa atual.
+O histórico mantém o motivo e a origem da decisão. O código verifica a
+referência à tool, não a correção semântica da conclusão do agente.
 
 O serviço reconstrói o contexto a partir dos passos e ações guardados, mas não
 restaura as mensagens internas nem o estado volátil dos agentes (como tarefas,

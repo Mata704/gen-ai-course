@@ -278,6 +278,16 @@ MIGRATIONS: list[str] = [
     ALTER TABLE agent_sessions ADD COLUMN active_since TEXT;
     CREATE INDEX actions_by_session ON incident_actions (session_id);
     """,
+    # 11: keep invalidated memory and its provenance in the audit history.
+    """
+    ALTER TABLE incident_memories ADD COLUMN invalidated_at TEXT;
+    ALTER TABLE incident_memories ADD COLUMN invalidated_by_type TEXT
+        CHECK (invalidated_by_type IN ('agent', 'user'));
+    ALTER TABLE incident_memories ADD COLUMN invalidated_by TEXT;
+    ALTER TABLE incident_memories ADD COLUMN invalidation_reason TEXT;
+    ALTER TABLE incident_memories ADD COLUMN invalidation_source_ref TEXT;
+    ALTER TABLE incident_memories ADD COLUMN invalidation_run_id TEXT REFERENCES pipeline_runs (run_id);
+    """,
 ]
 
 

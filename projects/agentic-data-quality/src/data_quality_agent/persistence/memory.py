@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Literal
 
 from data_quality_agent.harness.hooks import contains_personal_data
 from data_quality_agent.harness.policies import PolicyDenied
@@ -69,6 +69,80 @@ class MemoryRepository:
                     (summary.pipeline_id, source_ref, content.strip()),
                 ).fetchone()
                 memory_id = int(row["memory_id"])
+        memory = self.get(memory_id)
+        if memory.invalidated_at is not None:
+            raise PolicyDenied("This memory was invalidated; the same evidence cannot restore it.")
+        return memory
+
+    def invalidate_by_user(
+        self, memory_id: int, *, pipeline_id: str, reason: str, invalidated_by: str,
+    ) -> IncidentMemory:
+        return self._invalidate(
+            memory_id, pipeline_id=pipeline_id, reason=reason,
+            invalidated_by=invalidated_by, invalidated_by_type="user",
+        )
+
+    def invalidate_by_agent(
+        self, memory_id: int, *, run_id: str, reason: str, source_ref: str, invalidated_by: str,
+    ) -> IncidentMemory:
+        summary = self.runs.get_summary(run_id)
+        if summary is None:
+            raise PolicyDenied("Invalidation requires a known pipeline run.")
+        if invalidated_by != "investigation":
+            raise PolicyDenied("Only the investigation agent can invalidate memory.")
+        if not source_ref.startswith("tool:"):
+            raise PolicyDenied("Invalidation requires a successful current-run tool result.")
+        try:
+            call_id = int(source_ref.removeprefix("tool:"))
+        except ValueError as error:
+            raise PolicyDenied("Invalidation requires a successful current-run tool result.") from error
+        return self._invalidate(
+            memory_id, pipeline_id=summary.pipeline_id, reason=reason, invalidated_by=invalidated_by,
+            invalidated_by_type="agent", run_id=run_id, source_ref=source_ref, call_id=call_id,
+        )
+
+    def _invalidate(
+        self, memory_id: int, *, pipeline_id: str, reason: str, invalidated_by: str,
+        invalidated_by_type: Literal["agent", "user"], run_id: str | None = None,
+        source_ref: str | None = None, call_id: int | None = None,
+    ) -> IncidentMemory:
+        if not reason.strip() or len(reason) > 500:
+            raise ValueError("An invalidation reason of 1 to 500 characters is required.")
+        if not invalidated_by.strip() or len(invalidated_by) > 100:
+            raise ValueError("An invalidation author of 1 to 100 characters is required.")
+        if contains_personal_data(reason):
+            raise PolicyDenied("The invalidation reason cannot contain detected personal data.")
+        with self.database.transaction() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT pipeline_id, invalidated_at, valid_until FROM incident_memories WHERE memory_id = ?",
+                (memory_id,),
+            ).fetchone()
+            if row is None:
+                raise PolicyDenied(f"Unknown memory '{memory_id}'.")
+            if row["pipeline_id"] != pipeline_id:
+                raise PolicyDenied("Memory belongs to a different pipeline.")
+            if row["invalidated_at"] is not None:
+                raise PolicyDenied("This memory was already invalidated.")
+            if invalidated_by_type == "agent":
+                if datetime.fromisoformat(row["valid_until"]) <= _now():
+                    raise PolicyDenied("The agent can only invalidate active memories.")
+                evidence = connection.execute(
+                    "SELECT 1 FROM tool_calls WHERE call_id = ? AND run_id = ? "
+                    "AND agent = 'investigation' AND outcome = 'ok' "
+                    "AND tool NOT IN ('get_relevant_memory', 'remember_incident_context', "
+                    "'invalidate_incident_memory')",
+                    (call_id, run_id),
+                ).fetchone()
+                if evidence is None:
+                    raise PolicyDenied("Invalidation requires a successful current-run evidence tool.")
+            connection.execute(
+                "UPDATE incident_memories SET invalidated_at = ?, invalidated_by_type = ?, "
+                "invalidated_by = ?, invalidation_reason = ?, invalidation_source_ref = ?, "
+                "invalidation_run_id = ? WHERE memory_id = ?",
+                (_now().isoformat(), invalidated_by_type, invalidated_by.strip(), reason.strip(),
+                 source_ref, run_id, memory_id),
+            )
         return self.get(memory_id)
 
     def get(self, memory_id: int) -> IncidentMemory:
@@ -89,7 +163,7 @@ class MemoryRepository:
         query = "SELECT * FROM incident_memories WHERE pipeline_id = ?"
         params: list[str | int] = [pipeline_id]
         if active_only:
-            query += " AND valid_until > ?"
+            query += " AND valid_until > ? AND invalidated_at IS NULL"
             params.append(_now().isoformat())
         query += " ORDER BY created_at DESC"
         if limit is not None:
