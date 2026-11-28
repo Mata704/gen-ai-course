@@ -10,8 +10,8 @@ depois de a execução terminar.
 
 O simulador, persistência, agentes, tools locais/MCP, memória, aprovações locais,
 interface e avaliação determinística estão implementados. A avaliação
-estruturada dos diagnósticos e a retoma de investigações ainda não restauram
-todo o estado volátil da equipa. Consulte o [registo de progresso](progresso.md)
+estruturada não verifica a semântica completa do texto livre, e a retoma não
+restaura todo o estado volátil da equipa. Consulte o [registo de progresso](progresso.md)
 para o estado por marco e a [proposta de arquitetura](proposta-arquitetura.md)
 para distinguir o desenho-alvo do que existe hoje.
 
@@ -244,8 +244,8 @@ bloco `remediation` da sua
 
 | Ação | Quando é permitida | O que faz |
 |---|---|---|
-| `retry_ingestion` | incidente `pipeline_failure`; a plataforma da origem (MCP) reporta a origem como `operational` ou `degraded`; ainda há tentativas no orçamento (`max_automatic_retries`) | volta a ler a origem numa nova tentativa do mesmo incidente |
-| `quarantine_failed_records` | lote bloqueado só por regras ao nível da linha (não `minimum_rows` nem `freshness`) e registos falhados ≤ `max_quarantine_fraction` (5 %) | retém os registos falhados e processa os restantes numa nova tentativa, que volta a passar por todas as regras |
+| `retry_ingestion` | incidente `pipeline_failure`; a plataforma da origem (MCP) reporta a origem como `operational` ou `degraded`; ainda há tentativas no orçamento (`max_automatic_retries`) | agenda a ingestão em segundo plano; os agentes deixam de executar e retomam quando o resultado estiver guardado |
+| `quarantine_failed_records` | lote bloqueado só por regras ao nível da linha (não `minimum_rows` nem `freshness`) e registos falhados ≤ `max_quarantine_fraction` (5 %) | agenda a retenção dos registos falhados e o processamento dos restantes, que voltam a passar por todas as regras |
 
 - O estado da origem para o retry é lido pelo código na plataforma MCP; não é
   o agente que o indica.
@@ -253,9 +253,18 @@ bloco `remediation` da sua
   durante uma investigação e só sobre a tentativa mais recente.
 - Uma ação recusada pela política fica no audit como `blocked`, com o motivo,
   e o agente recebe esse motivo.
-- O resultado devolve ao agente apenas o novo `run_id`, os estados e as
-  contagens. A equipa passa a trabalhar sobre a nova tentativa; o código
-  verifica a recuperação, ou o orquestrador pede a análise dos novos findings.
+- Ambas as ações devolvem `scheduled`; a mesma sessão lógica fica em espera,
+  sem agentes ativos nem consultas repetidas. Quando a tentativa termina, o
+  serviço guarda o resultado e retoma essa sessão: o código verifica a
+  recuperação ou a equipa investiga os novos findings.
+- Cada sessão pode pedir no máximo três ações automáticas, somando retry e
+  quarentena. Se o limite for atingido sem recuperação, o incidente termina
+  por resolver e pede revisão humana. A fração de quarentena também é
+  acumulada sobre o lote inicial da quarentena durante essa sessão.
+- A simulação executa o trabalho em segundo plano no processo local. Se o
+  processo parar durante a ação, o pedido fica registado e pode ser retomado
+  pela interface com a mesma chave idempotente; depois, a investigação pode
+  ser retomada manualmente na mesma sessão lógica.
 - Os registos falhados ficam em `failed_records`, separados do warehouse, com
   estados `held`, `released` ou `discarded` (inicialmente `held`); aparecem no
   frontend, na secção **Ações automáticas**, apenas para revisão humana.
@@ -270,8 +279,8 @@ bloco `remediation` da sua
   têm de aprovar a alteração; só esses limites podem ser alterados e a nova
   versão aplica-se a execuções futuras, não às tentativas existentes.
 - Se o processo for interrompido durante uma ação, **Retomar ações
-  interrompidas** reutiliza o mesmo `run_id` idempotente; só sessões sem
-  atividade há pelo menos 10 minutos podem ser retomadas.
+  interrompidas** reutiliza o mesmo `run_id` idempotente. Uma sessão ainda
+  marcada como ativa só pode ser recuperada após 10 minutos.
 - Os agentes podem consultar memória ativa da pipeline. Investigation pode
   guardar uma nota curta apenas com referência a uma tool bem-sucedida e prazo
   (1–365 dias); o código rejeita dados pessoais detetados.
@@ -281,15 +290,19 @@ bloco `remediation` da sua
 
 ## Retoma de investigações
 
-**Retomar uma investigação não restaura a sessão do modelo.** Depois de uma
-sessão ficar sem atividade durante 10 minutos, o operador pode encerrá-la como
-interrompida e iniciar uma sessão nova. O serviço reconstrói até 4.000
+**Uma sessão lógica não restaura as mensagens internas do modelo.** Ao chegar
+o resultado de uma ação, mantém-se o identificador da sessão, o histórico de
+passos, as ações e o limite de ações. O serviço reconstrói o contexto e os
+agentes voltam a consultar as tools; não são restaurados os objetos em memória.
+Após 10 minutos, uma investigação ativa interrompida pode ser recuperada pelo
+operador. Se tiver uma ação associada, a sessão lógica é preservada; caso
+contrário, inicia-se uma sessão nova. O serviço reconstrói até 4.000
 caracteres de contexto a partir dos passos concluídos, ações e erros das três
-sessões mais recentes do incidente.
+sessões mais recentes do incidente, além do resumo das ações da sessão atual.
 
 O contexto reconstruído não restaura o estado em memória da equipa, como
 delegações já usadas, tarefas repetidas, evidência recolhida ou pergunta de
-seguimento pendente. A nova sessão volta a consultar as tools; as leituras
+seguimento pendente. A equipa volta a consultar as tools; as leituras
 podem repetir-se. As ações interrompidas têm um caminho separado: usam o mesmo
 `execution_run_id` idempotente e verificam a execução/destino antes de a
 finalizar ou repetir. Esta retoma local não é garantia de recuperação de um

@@ -12,6 +12,8 @@ from data_quality_agent.harness.policies import PolicyDenied
 from data_quality_agent.persistence.database import Database
 from data_quality_agent.persistence.models import ActionName, FailedRecord, IncidentAction
 
+MAX_ACTIONS_PER_SESSION = 3
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -23,16 +25,28 @@ class ActionRepository:
 
     def claim(
         self, incident_id: str, source_run_id: str, action: ActionName, requested_by: str, *,
-        request: dict[str, Any] | None = None,
+        request: dict[str, Any] | None = None, detail: str = "", session_id: str | None = None,
     ) -> int:
         """Reserve the action; a second request for the same action on the same attempt is denied."""
         try:
             with self.database.transaction() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                if session_id is not None:
+                    count = connection.execute(
+                        "SELECT COUNT(*) FROM incident_actions WHERE session_id = ?", (session_id,),
+                    ).fetchone()[0]
+                    if count >= MAX_ACTIONS_PER_SESSION:
+                        raise PolicyDenied(
+                            f"Automatic action limit reached: {MAX_ACTIONS_PER_SESSION} per investigation."
+                        )
                 cursor = connection.execute(
                     "INSERT INTO incident_actions "
-                    "(incident_id, source_run_id, action, requested_by, status, requested_at, request_json) "
-                    "VALUES (?, ?, ?, ?, 'running', ?, ?)",
-                    (incident_id, source_run_id, action, requested_by, _now(), json.dumps(request or {})),
+                    "(incident_id, source_run_id, action, requested_by, status, detail, requested_at, "
+                    "request_json, session_id) VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?)",
+                    (
+                        incident_id, source_run_id, action, requested_by, detail, _now(),
+                        json.dumps(request or {}), session_id,
+                    ),
                 )
                 action_id = int(cursor.lastrowid)
                 run_id = str(uuid5(NAMESPACE_URL, f"agentic-data-quality/action/{action_id}"))

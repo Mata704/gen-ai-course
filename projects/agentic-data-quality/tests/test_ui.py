@@ -390,6 +390,9 @@ def test_agent_created_attempt_is_inline_and_has_separate_collapsible_telemetry(
     service = PipelineService(ui_database)
     [action] = service.actions.list_actions()
     primary = action.source_run_id
+    service.wait_for_background_actions(primary, timeout=30)
+    app.button(key="refresh_workspace").click().run()
+    [action] = service.actions.list_actions()
     child = action.result_run_id
     assert child is not None
     assert child != primary

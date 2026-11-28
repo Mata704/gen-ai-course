@@ -15,7 +15,9 @@ Pass its findings, evidence and constraints to remediation: it decides whether a
 (retry of a failed ingestion, quarantine of a few invalid records) and runs it if the policy allows.
 If remediation returns needs_evidence, ask investigation the focused follow_up_question, then pass
 its answer back to remediation. Each follow-up must answer a concrete gap, not repeat the analysis.
-After an action the current attempt changes. Code verifies recovery; if it did not recover,
+If an action is scheduled, return status=waiting_for_action with its pending_action_ref and stop
+delegating. The service resumes the investigation when the new attempt finishes.
+After an action result the current attempt changes. Code verifies recovery; if it did not recover,
 ask investigation about the new findings before consulting remediation again.
 Stop when delegation is blocked for lack of progress or budget; return unresolved with the reason.
 End with awaiting_correction only after consulting remediation, unresolved if no safe next step is
@@ -34,11 +36,12 @@ MAX_NO_PROGRESS = 2
 class OrchestrationResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    status: Literal["awaiting_correction", "unresolved", "resolved"]
+    status: Literal["awaiting_correction", "unresolved", "resolved", "waiting_for_action"]
     summary: str = Field(min_length=1)
     probable_cause: str = Field(min_length=1)
     evidence_refs: list[str] = Field(min_length=1)
     actions_taken: list[str] = Field(default_factory=list)
+    pending_action_ref: str | None = None
     next_step: str = Field(min_length=1)
 
 
@@ -50,6 +53,12 @@ def check_outcome(
         return "Cite evidence actually received from specialists."
     if not set(outcome.actions_taken) <= {ref for report in reports for ref in report.actions_taken}:
         return "List only actions reported as executed by the specialists."
+    pending_refs = {report.pending_action_ref for report in reports if report.pending_action_ref is not None}
+    if outcome.status == "waiting_for_action":
+        if len(pending_refs) != 1 or outcome.pending_action_ref not in pending_refs:
+            return "waiting_for_action must cite the single action that is still running."
+    elif outcome.pending_action_ref is not None or pending_refs:
+        return "A scheduled action requires status=waiting_for_action and its pending_action_ref."
     if outcome.status == "awaiting_correction" and not any(r.role == "remediation" for r in reports):
         return "Ask remediation for the correction requirements first."
     return None

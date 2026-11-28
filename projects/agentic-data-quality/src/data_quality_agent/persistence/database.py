@@ -272,6 +272,12 @@ MIGRATIONS: list[str] = [
         report_json TEXT NOT NULL
     );
     """,
+    # 10: associate automatic actions with the logical investigation that requested them.
+    """
+    ALTER TABLE incident_actions ADD COLUMN session_id TEXT REFERENCES agent_sessions (session_id);
+    ALTER TABLE agent_sessions ADD COLUMN active_since TEXT;
+    CREATE INDEX actions_by_session ON incident_actions (session_id);
+    """,
 ]
 
 

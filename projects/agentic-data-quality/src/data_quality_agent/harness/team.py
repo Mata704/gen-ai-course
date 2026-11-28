@@ -71,6 +71,7 @@ class AgentTeam:
         self, model: Model | str, runs: RunRepository, platform: PlatformClient | None,
         run_id: str, on_step: AgentListener, *, executor: ActionExecutor | None = None,
         session_id: str | None = None,
+        on_action_scheduled: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.model = model
         self.session_id = session_id
@@ -89,8 +90,10 @@ class AgentTeam:
         self.evidence: set[str] = set()
         self.no_progress = 0
         self.pending_question: str | None = None
+        self.pending_action: dict[str, Any] | None = None
+        self.on_action_scheduled = on_action_scheduled
         self.actions = None if executor is None else RemediationActions(
-            executor, on_executed=self._moved_to,
+            executor, session_id=session_id, on_action_result=self._action_result,
         )
         self.gateways: dict[str, ToolGateway] = {}
         self.specialists = {role: self._build_specialist(role) for role in SPECIALISTS}
@@ -113,6 +116,20 @@ class AgentTeam:
                 "The attempt changed. Return the action result to the orchestrator; "
                 "a new investigation is required before another remediation action."
             )
+
+    def _action_result(self, result: dict[str, Any]) -> None:
+        if result.get("status") == "scheduled":
+            self.pending_action = result
+            for gateway in self.gateways.values():
+                gateway.session.action_pause_reason = (
+                    "The automatic action is running. Stop delegating until its result arrives."
+                )
+            self.on_step("remediation", "action", f"{result['action']} scheduled: {result['ref']}")
+            if self.on_action_scheduled is not None:
+                self.on_action_scheduled(result)
+            return
+        if result.get("status") == "executed":
+            self._moved_to(result)
 
     def _build_specialist(self, role: AgentRole) -> Agent[None, SpecialistReport]:
         harness = SPECIALISTS[role]
@@ -162,6 +179,8 @@ class AgentTeam:
                     if spec.action and result.get("status") == "executed":
                         observed.actions.add(result["ref"])
                         self.on_step(role, "action", f"{spec.name}: {result.get('detail', '')}")
+                    if spec.action and result.get("status") == "scheduled":
+                        observed.pending_actions.add(result["ref"])
                 outcome = result.get("error", result.get("reason", result.get("tool_ref", "ok")))
                 self.on_step(role, "tool", f"{spec.name}: {outcome}")
                 return result
@@ -186,6 +205,8 @@ class AgentTeam:
         return selected
 
     async def ask(self, role: AgentRole, task: str) -> SpecialistReport:
+        if self.pending_action is not None:
+            self._block(role, "An automatic action is running; stop delegating and report the pending action.")
         self.delegations += 1
         if self.delegations > orchestrator.MAX_DELEGATIONS:
             self._block(role, "Delegation budget exhausted. Stop and report unresolved.")
@@ -269,10 +290,16 @@ class AgentTeam:
 
         @agent.output_validator
         def validate(ctx: RunContext[None], outcome: OrchestrationResult) -> OrchestrationResult:
-            verified = recovery_verified(self.runs.get_run(self.run_id))
             problem = orchestrator.check_outcome(outcome, self.reports)
             if problem is not None:
                 raise ModelRetry(problem)
+            if self.pending_action is not None:
+                if outcome.status != "waiting_for_action":
+                    raise ModelRetry("The action was scheduled. Return status=waiting_for_action and its pending ref.")
+                if outcome.pending_action_ref != self.pending_action.get("ref"):
+                    raise ModelRetry("Cite the pending action ref returned by retry_ingestion.")
+                return outcome
+            verified = recovery_verified(self.runs.get_run(self.run_id))
             if not verified and outcome.status == "awaiting_correction":
                 remediation = self.current_reports.get("remediation")
                 if remediation is None or remediation.decision != "awaiting_correction":

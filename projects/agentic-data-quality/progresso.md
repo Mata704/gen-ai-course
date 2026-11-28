@@ -609,9 +609,12 @@ alteração de regras e validação mais ampla do filtro de dados pessoais.
 - Os seis casos estão divididos em `development` e `held_out`; o CLI permite
   executar cada conjunto separadamente. A avaliação usa expectativas
   determinísticas e não um LLM como juiz do texto livre.
-- A retoma de investigação está documentada como uma sessão nova com contexto
-  reconstruído. Um teste cobre o reinício após checkpoint; o teste existente
-  de ações cobre recuperação após efeito persistido.
+- A retoma usa contexto reconstruído; uma sessão sem ação associada é
+  reiniciada. Há testes de checkpoint e de recuperação após efeito persistido.
+- Retry e quarentena são agendados em segundo plano; a sessão lógica fica em
+  espera e é retomada com o resultado persistido. O limite é de três ações por
+  sessão e a quarentena acumulada respeita a fração do lote inicial. A fila é
+  local ao processo; após reinício, a retoma é manual e usa a mesma chave.
 - A aprovação local ficou explicitamente descrita como autorrelato, sem
   autenticação ou valor como controlo de acesso.
 - Configurado Ruff para validação local de estilo e erros estáticos. Não foi
@@ -627,7 +630,7 @@ avaliação da qualidade do texto livre do diagnóstico.
 
 ### Validação
 
-- `uv sync --locked --extra dev`, `ruff check src tests`, os 112 testes de
+- `uv sync --locked --extra dev`, `ruff check src tests`, os 113 testes de
   `pytest` e `uv build` passaram em Python 3.14.6.
 
 ## Próximos registos

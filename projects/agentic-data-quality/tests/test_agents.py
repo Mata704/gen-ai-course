@@ -2,6 +2,7 @@ import asyncio
 import json
 import re
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 import pytest
@@ -18,6 +19,7 @@ from data_quality_agent.persistence.audit import AuditRepository
 from data_quality_agent.persistence.telemetry import TelemetryRepository
 from data_quality_agent.service import PipelineService
 from data_quality_agent.simulator.engine import SCENARIOS_DIR, DATASETS_DIR
+from data_quality_agent.simulator.models import Fault, FaultKind
 from data_quality_agent.tools import PlatformClient
 
 
@@ -75,7 +77,20 @@ def scripted_model(
                 )])
             if "ask_remediation" not in returned:
                 return ModelResponse(parts=[ToolCallPart("ask_remediation", {"task": json.dumps(returned)})])
-            actions = returned.get("ask_remediation", {}).get("actions_taken", [])
+            remediation = returned["ask_remediation"]
+            actions = remediation.get("actions_taken", [])
+            if remediation.get("decision") == "action_scheduled":
+                return ModelResponse(parts=[ToolCallPart(output_name, {
+                    "status": "waiting_for_action",
+                    "summary": "Retry scheduled; waiting for the ingestion result.",
+                    "probable_cause": "The source was unavailable.",
+                    "evidence_refs": [
+                        ref for report in returned.values() for ref in report["evidence_refs"]
+                    ],
+                    "actions_taken": actions,
+                    "pending_action_ref": remediation["pending_action_ref"],
+                    "next_step": "Continue the investigation when the retry result arrives.",
+                })])
             return ModelResponse(parts=[ToolCallPart(output_name, {
                 "status": "resolved" if false_resolution else "awaiting_correction",
                 "summary": "Action result returned." if actions else "A corrected batch is needed.",
@@ -112,8 +127,12 @@ def scripted_model(
             "actions_taken": [
                 value["ref"] for value in returned.values() if value.get("status") == "executed"
             ],
+            "pending_action_ref": next(
+                (value["ref"] for value in returned.values() if value.get("status") == "scheduled"), None,
+            ),
             "decision": (
                 "complete" if role == "investigation" else "needs_evidence" if requesting else
+                "action_scheduled" if any(v.get("status") == "scheduled" for v in returned.values()) else
                 "action_executed" if any(v.get("status") == "executed" for v in returned.values())
                 else "awaiting_correction"
             ),
@@ -218,6 +237,7 @@ def test_fabricated_evidence_is_rejected_and_persisted(tmp_path: Path) -> None:
 def test_remediation_retries_and_code_confirms_despite_model_awaiting_correction(tmp_path: Path) -> None:
     service = PipelineService(tmp_path / "history.sqlite3")
     failed = service.run(SCENARIOS_DIR / "source_unavailable.json", agent_model=scripted_model(action="retry_ingestion"))
+    service.wait_for_background_actions(failed.run_id)
     workflow = service.incidents.get_for_run(failed.run_id)
     assert workflow.status == "resolved"
     [action] = service.actions.list_actions(failed.run_id)
@@ -234,20 +254,69 @@ def test_remediation_retries_and_code_confirms_despite_model_awaiting_correction
     retried = service.runs.get_run(workflow.latest_run_id)
     assert retried.pipeline_status.value == "succeeded"
     assert len(retried.output_records) == 40
-    outcome = service.incidents.list_sessions(failed.run_id)[0].outcome
-    assert outcome["actions_taken"] == [f"action:{action.action_id}"]
-    [session] = service.incidents.list_sessions(failed.run_id)
-    completed = [
-        step for step in service.incidents.list_steps(session.session_id) if step.kind == "completed"
+    attempts = service.incidents.list_attempts(workflow.incident_id)
+    sessions = [
+        session for attempt in attempts for session in service.incidents.list_sessions(attempt.run_id)
     ]
+    [resumed] = sessions
+    assert resumed.outcome["status"] == "resolved"
+    assert any(
+        step.kind == "action" and f"action:{action.action_id}" in step.message
+        for step in service.incidents.list_steps(resumed.session_id)
+    )
+    completed = [step for step in service.incidents.list_steps(resumed.session_id) if step.kind == "completed"]
     assert [step.agent for step in completed[-2:]] == ["orchestrator", "verification"]
-    assert json.loads(completed[-2].message)["status"] == "awaiting_correction"
+    assert json.loads(completed[-2].message)["status"] == "resolved"
     assert json.loads(completed[-1].message) == {
         "run_id": workflow.latest_run_id,
-        "proposed_status": "awaiting_correction",
+        "proposed_status": "resolved",
         "confirmed_status": "resolved",
         "recovery_verified": True,
     }
+
+
+def test_retry_yields_the_agent_until_the_ingestion_result_arrives(tmp_path: Path, monkeypatch) -> None:
+    service = PipelineService(tmp_path / "history.sqlite3")
+    source = service.run(SCENARIOS_DIR / "source_unavailable.json")
+    worker_started = Event()
+    release_worker = Event()
+    original_run = service._run
+
+    def wait_for_release(*args, run_id=None, **kwargs):
+        if run_id is not None and run_id != source.run_id:
+            worker_started.set()
+            if not release_worker.wait(timeout=5):
+                raise TimeoutError("Test did not release the retry worker.")
+        return original_run(*args, run_id=run_id, **kwargs)
+
+    monkeypatch.setattr(service, "_run", wait_for_release)
+    outcome = service.analyze(source.run_id, scripted_model(action="retry_ingestion"))
+
+    assert outcome.status == "waiting_for_action"
+    assert worker_started.wait(timeout=2)
+    workflow = service.incidents.get_for_run(source.run_id)
+    assert workflow.status == "waiting_for_action"
+    [initial_session] = service.incidents.list_sessions(source.run_id)
+    assert initial_session.status == "waiting"
+    assert initial_session.outcome["status"] == "waiting_for_action"
+    [action] = service.actions.list_actions(workflow.incident_id)
+    assert action.status == "running"
+    assert service.is_action_in_flight(action.action_id)
+
+    release_worker.set()
+    service.wait_for_background_actions(workflow.incident_id, timeout=5)
+
+    resumed = service.incidents.get_for_run(source.run_id)
+    assert resumed.status == "resolved"
+    assert len(service.incidents.list_attempts(workflow.incident_id)) == 2
+    assert service.actions.get_action(action.action_id).status == "executed"
+    sessions = [
+        session for attempt in service.incidents.list_attempts(workflow.incident_id)
+        for session in service.incidents.list_sessions(attempt.run_id)
+    ]
+    assert len(sessions) == 1
+    assert sessions[0].session_id == initial_session.session_id
+    assert sessions[0].outcome["status"] == "resolved"
 
 
 def test_agent_evaluation_checks_the_retry_trajectory(tmp_path: Path) -> None:
@@ -300,14 +369,14 @@ def test_team_records_each_request_once_across_action_attempts(tmp_path: Path) -
     run = service.run(
         SCENARIOS_DIR / "source_unavailable.json", agent_model=FunctionModel(respond, model_name="scripted-usage"),
     )
-    workflow = service.incidents.get_for_run(run.run_id)
+    service.wait_for_background_actions(run.run_id)
     calls = TelemetryRepository(service.database).list_calls()
 
     assert len(calls) == len(requests)
     assert sum(call.input_tokens for call in calls) == len(requests) * 100
     assert sum(call.output_tokens for call in calls) == len(requests) * 20
     assert {call.model_name for call in calls} == {"scripted-usage"}
-    assert {call.run_id for call in calls} == {run.run_id, workflow.latest_run_id}
+    assert {call.run_id for call in calls} == {run.run_id}
     [session] = service.incidents.list_sessions(run.run_id)
     assert {call.session_id for call in calls} == {session.session_id}
 
@@ -319,6 +388,7 @@ def test_quarantine_delivers_the_rest_and_records_never_reach_the_agents(tmp_pat
         SCENARIOS_DIR / "few_invalid_records.json",
         agent_model=scripted_model(action="quarantine_failed_records", seen=seen),
     )
+    service.wait_for_background_actions(blocked.run_id)
     workflow = service.incidents.get_for_run(blocked.run_id)
     assert workflow.status == "resolved"
     delivered = service.runs.get_run(workflow.latest_run_id)
@@ -329,6 +399,178 @@ def test_quarantine_delivers_the_rest_and_records_never_reach_the_agents(tmp_pat
     ]
     # Humans can review the held-back records; the agents only saw rules, counts and positions.
     assert seen and not any(re.search(r"ORD-\d", text) for text in seen)
+
+
+def test_quarantine_yields_and_resumes_the_same_session(tmp_path: Path, monkeypatch) -> None:
+    service = PipelineService(tmp_path / "history.sqlite3")
+    source = service.run(SCENARIOS_DIR / "few_invalid_records.json")
+    started, release = Event(), Event()
+    original_run = service._run
+
+    def wait_for_release(*args, run_id=None, **kwargs):
+        if run_id is not None:
+            started.set()
+            if not release.wait(timeout=10):
+                raise TimeoutError("Test did not release the quarantine worker.")
+        return original_run(*args, run_id=run_id, **kwargs)
+
+    monkeypatch.setattr(service, "_run", wait_for_release)
+    try:
+        outcome = service.analyze(source.run_id, scripted_model(action="quarantine_failed_records"))
+        assert outcome.status == "waiting_for_action"
+        assert started.wait(timeout=5)
+        [session] = service.incidents.list_sessions(source.run_id)
+        assert session.status == "waiting"
+        assert service.incidents.get_for_run(source.run_id).status == "waiting_for_action"
+    finally:
+        release.set()
+    service.wait_for_background_actions(source.run_id, timeout=30)
+    [resumed] = service.incidents.list_sessions(source.run_id)
+    assert resumed.session_id == session.session_id
+    assert resumed.status == "completed"
+    assert resumed.outcome["status"] == "resolved"
+    assert len(service.actions.list_failed_records(source.run_id)) == 2
+
+
+def test_retry_quality_failure_resumes_and_can_schedule_quarantine(tmp_path: Path, monkeypatch) -> None:
+    service = PipelineService(tmp_path / "history.sqlite3")
+    source = service.run(SCENARIOS_DIR / "source_unavailable.json")
+    original_run = service._run
+    contexts: list[str] = []
+    original_team_run = AgentTeam.run
+    retry_model = scripted_model(action="retry_ingestion")
+    quarantine_model = scripted_model(action="quarantine_failed_records")
+
+    def fail_retry_quality(scenario, *args, input_records=None, run_id=None, **kwargs):
+        if run_id is not None and input_records is None:
+            scenario = scenario.model_copy(update={"faults": [
+                Fault(kind=FaultKind.SET_VALUE, row_index=0, field="amount", value=-1),
+            ]})
+        return original_run(scenario, *args, input_records=input_records, run_id=run_id, **kwargs)
+
+    async def capture_context(self, incident_id, *, resume_context=""):
+        contexts.append(resume_context)
+        return await original_team_run(self, incident_id, resume_context=resume_context)
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        prompt = next(
+            part.content for message in messages if isinstance(message, ModelRequest)
+            for part in message.parts if isinstance(part, UserPromptPart)
+        )
+        match = re.search(r"Current attempt(?: run_id)?: ([\w-]+)", prompt)
+        assert match
+        model = retry_model if match.group(1) == source.run_id else quarantine_model
+        assert model.function is not None
+        return model.function(messages, info)
+
+    monkeypatch.setattr(service, "_run", fail_retry_quality)
+    monkeypatch.setattr(AgentTeam, "run", capture_context)
+    assert service.analyze(source.run_id, FunctionModel(respond)).status == "waiting_for_action"
+    service.wait_for_background_actions(source.run_id, timeout=60)
+    assert service.incidents.get_for_run(source.run_id).status == "resolved"
+    actions = service.actions.list_actions(source.run_id)
+    assert [action.action for action in actions] == ["retry_ingestion", "quarantine_failed_records"]
+    [session] = service.incidents.list_sessions(source.run_id)
+    assert all(action.session_id == session.session_id for action in actions)
+    assert any("retry_ingestion" in context and "valid-amount" in context for context in contexts)
+
+
+def test_repeated_failed_actions_stop_after_three_in_same_session(tmp_path: Path, monkeypatch) -> None:
+    service = PipelineService(tmp_path / "history.sqlite3")
+    pipeline = service.current_pipeline("orders_daily")
+    pipeline = pipeline.model_copy(update={
+        "remediation": pipeline.remediation.model_copy(update={"max_quarantine_fraction": 0.2}),
+    })
+    monkeypatch.setattr(service, "current_pipeline", lambda _: pipeline)
+    source = service.run(SCENARIOS_DIR / "few_invalid_records.json")
+    original_run = service._run
+
+    def fail_again(*args, input_records=None, **kwargs):
+        if input_records is not None:
+            input_records = [dict(record) for record in input_records]
+            input_records[0]["amount"] = -1
+        return original_run(*args, input_records=input_records, **kwargs)
+
+    monkeypatch.setattr(service, "_run", fail_again)
+    outcome = service.analyze(source.run_id, scripted_model(action="quarantine_failed_records"))
+    assert outcome.status == "waiting_for_action"
+    service.wait_for_background_actions(source.run_id, timeout=60)
+    workflow = service.incidents.get_for_run(source.run_id)
+    assert workflow.status == "unresolved"
+    [session] = service.incidents.list_sessions(source.run_id)
+    assert session.status == "completed"
+    assert "Limite de 3 ações" in session.outcome["summary"]
+    actions = service.actions.list_actions(source.run_id)
+    assert len(actions) == 3
+    assert all(action.session_id == session.session_id and action.status == "executed" for action in actions)
+    calls = AuditRepository(service.database).list_calls(limit=None)
+    assert any(call.tool == "quarantine_failed_records" and call.outcome == "blocked" for call in calls)
+
+
+def test_quarantine_cannot_exceed_original_batch_limit_across_attempts(tmp_path: Path, monkeypatch) -> None:
+    service = PipelineService(tmp_path / "history.sqlite3")
+    source = service.run(SCENARIOS_DIR / "few_invalid_records.json")
+    original_run = service._run
+
+    def fail_again(*args, input_records=None, **kwargs):
+        if input_records is not None:
+            input_records = [dict(record) for record in input_records]
+            input_records[0]["amount"] = -1
+        return original_run(*args, input_records=input_records, **kwargs)
+
+    monkeypatch.setattr(service, "_run", fail_again)
+    service.analyze(source.run_id, scripted_model(action="quarantine_failed_records"))
+    service.wait_for_background_actions(source.run_id, timeout=30)
+    assert service.incidents.get_for_run(source.run_id).status == "awaiting_correction"
+    assert len(service.actions.list_actions(source.run_id)) == 1
+    assert len(service.actions.list_failed_records(source.run_id)) == 2
+    assert any(
+        "cumulative quarantine limit" in call.detail
+        for call in AuditRepository(service.database).list_calls(limit=None)
+        if call.tool == "quarantine_failed_records" and call.outcome == "blocked"
+    )
+
+
+@pytest.mark.parametrize("scenario,action", [
+    ("source_unavailable.json", "retry_ingestion"),
+    ("few_invalid_records.json", "quarantine_failed_records"),
+])
+def test_manual_action_recovery_resumes_same_session(tmp_path: Path, monkeypatch, scenario: str, action: str) -> None:
+    service = PipelineService(tmp_path / "history.sqlite3")
+    source = service.run(SCENARIOS_DIR / scenario)
+    monkeypatch.setattr(service, "_dispatch_deferred_actions", lambda: None)
+    outcome = service.analyze(source.run_id, scripted_model(action=action))
+    assert outcome.status == "waiting_for_action"
+    [original_session] = service.incidents.list_sessions(source.run_id)
+    assert original_session.status == "waiting"
+    [recovered] = service.recover_interrupted_actions(source.run_id)
+    assert service.incidents.get_for_run(source.run_id).status == "analysis_failed"
+    final = service.analyze(recovered["run_id"], scripted_model(action=action))
+    assert final.status == "resolved"
+    [session] = service.incidents.list_sessions(source.run_id)
+    assert session.session_id == original_session.session_id
+    assert session.status == "completed"
+    assert service.actions.list_actions(source.run_id)[0].session_id == session.session_id
+
+
+def test_manual_recovery_preserves_session_if_process_stops_before_pause(tmp_path: Path, monkeypatch) -> None:
+    service = PipelineService(tmp_path / "history.sqlite3")
+    source = service.run(SCENARIOS_DIR / "few_invalid_records.json")
+    monkeypatch.setattr(service, "_dispatch_deferred_actions", lambda: None)
+    service.analyze(source.run_id, scripted_model(action="quarantine_failed_records"))
+    [session] = service.incidents.list_sessions(source.run_id)
+    with service.database.transaction() as connection:
+        connection.execute(
+            "UPDATE agent_sessions SET status = 'running', active_since = '2000-01-01T00:00:00+00:00' "
+            "WHERE session_id = ?", (session.session_id,),
+        )
+        connection.execute(
+            "UPDATE incident_workflows SET status = 'investigating' WHERE incident_id = ?", (source.run_id,),
+        )
+    [recovered] = service.recover_interrupted_actions(source.run_id)
+    assert service.analyze(recovered["run_id"], scripted_model()).status == "resolved"
+    [resumed] = service.incidents.list_sessions(source.run_id)
+    assert resumed.session_id == session.session_id and resumed.status == "completed"
 
 
 def test_quarantine_is_denied_when_too_many_records_fail(tmp_path: Path) -> None:
@@ -351,12 +593,15 @@ def test_orchestrator_routes_missing_evidence_back_to_investigation(tmp_path: Pa
         SCENARIOS_DIR / "source_unavailable.json",
         agent_model=scripted_model(action="retry_ingestion", follow_up=True),
     )
+    service.wait_for_background_actions(failed.run_id)
     [session] = service.incidents.list_sessions(failed.run_id)
     reports = [
         json.loads(step.message) for step in service.incidents.list_steps(session.session_id)
         if step.kind == "completed" and step.agent in {"investigation", "remediation"}
     ]
-    assert [r["decision"] for r in reports] == ["complete", "needs_evidence", "complete", "action_executed"]
+    assert [r["decision"] for r in reports] == [
+        "complete", "needs_evidence", "complete", "action_scheduled",
+    ]
     assert service.incidents.get_for_run(failed.run_id).status == "resolved"
     assert any(
         call.tool == "get_source_status" and call.agent == "investigation"
@@ -397,45 +642,19 @@ def test_failed_quarantine_attempt_is_investigated_before_more_remediation(tmp_p
     ]})
     monkeypatch.setattr(service, "current_pipeline", lambda _: pipeline)
     base = scripted_model(action="quarantine_failed_records")
+    prompts = []
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        names = {tool.name for tool in info.function_tools}
-        returns = [
-            part for message in messages if isinstance(message, ModelRequest)
-            for part in message.parts if isinstance(part, ToolReturnPart)
-        ]
-        remediations = [part for part in returns if part.tool_name == "ask_remediation"]
-        investigations = [part for part in returns if part.tool_name == "ask_investigation"]
-        action_results = [
-            content(part.content) for part in returns if part.tool_name == "quarantine_failed_records"
-        ]
-        executed = next((value for value in action_results if value.get("status") == "executed"), None)
-        if "quarantine_failed_records" in names and executed:
-            if len(action_results) == 1:
-                return ModelResponse(parts=[ToolCallPart(
-                    "quarantine_failed_records", {"run_id": executed["new_run_id"]},
-                )])
-            assert action_results[-1]["status"] == "blocked"
-            assert "new investigation is required" in action_results[-1]["reason"]
-            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {
-                "role": "remediation", "decision": "action_executed",
-                "summary": "The new attempt failed a batch-level rule.",
-                "recommendation": "Investigate the new attempt before acting again.",
-                "evidence_refs": [executed["tool_ref"]], "actions_taken": [executed["ref"]],
-            })])
-        if "ask_investigation" in names and remediations:
-            if len(investigations) == 1:
-                return ModelResponse(parts=[ToolCallPart(
-                    "ask_investigation", {"task": "Investigate the new attempt's quality findings."},
-                )])
-            if len(remediations) == 1:
-                return ModelResponse(parts=[ToolCallPart(
-                    "ask_remediation", {"task": "Choose a safe next step for the new findings."},
-                )])
+        if "ask_investigation" in {tool.name for tool in info.function_tools}:
+            prompts.extend(
+                part.content for message in messages if isinstance(message, ModelRequest)
+                for part in message.parts if isinstance(part, UserPromptPart)
+            )
         assert base.function is not None
         return base.function(messages, info)
 
     blocked = service.run(SCENARIOS_DIR / "few_invalid_records.json", agent_model=FunctionModel(respond))
+    service.wait_for_background_actions(blocked.run_id)
     workflow = service.incidents.get_for_run(blocked.run_id)
     assert workflow.status == "awaiting_correction"
     latest = service.runs.get_run(workflow.latest_run_id)
@@ -443,12 +662,14 @@ def test_failed_quarantine_attempt_is_investigated_before_more_remediation(tmp_p
     assert latest.output_records == []
     assert len(service.actions.list_failed_records(workflow.incident_id)) == 2
     [session] = service.incidents.list_sessions(blocked.run_id)
+    assert any("quarantine_failed_records" in prompt and "minimum-volume" in prompt for prompt in prompts)
     completed = [
         step.agent for step in service.incidents.list_steps(session.session_id)
         if step.kind == "completed"
     ]
     assert completed == [
-        "investigation", "remediation", "investigation", "remediation", "orchestrator", "verification",
+        "investigation", "remediation", "orchestrator", "investigation", "remediation",
+        "orchestrator", "verification",
     ]
 
 
@@ -458,16 +679,20 @@ def test_final_recovery_hook_reads_destination_after_orchestrator_returns(tmp_pa
 
     async def lose_delivery_after_response(self, incident_id, *, resume_context=""):
         outcome = await original(self, incident_id, resume_context=resume_context)
+        if outcome.status == "waiting_for_action":
+            return outcome
         service.simulator.destination.delete_run(self.run_id)
         return outcome.model_copy(update={"status": "resolved"})
 
     monkeypatch.setattr(AgentTeam, "run", lose_delivery_after_response)
-    with pytest.raises(AgentExecutionError, match="deterministic recovery verification failed"):
-        service.run(
-            SCENARIOS_DIR / "source_unavailable.json",
-            agent_model=scripted_model(action="retry_ingestion"),
-        )
+    service.run(
+        SCENARIOS_DIR / "source_unavailable.json",
+        agent_model=scripted_model(action="retry_ingestion"),
+    )
     [action] = service.actions.list_actions()
+    with pytest.raises(AgentExecutionError, match="deterministic recovery verification failed"):
+        service.wait_for_background_actions(action.incident_id)
+    action = service.actions.get_action(action.action_id)
     workflow = service.incidents.get_for_run(action.source_run_id)
     assert workflow.status == "analysis_failed"
     assert workflow.latest_run_id == action.result_run_id
@@ -485,7 +710,7 @@ def test_stale_investigation_restarts_with_persisted_checkpoint_context(tmp_path
     )
     with service.database.transaction() as connection:
         connection.execute(
-            "UPDATE agent_sessions SET started_at = '2000-01-01T00:00:00+00:00' WHERE session_id = ?",
+            "UPDATE agent_sessions SET active_since = '2000-01-01T00:00:00+00:00' WHERE session_id = ?",
             (session_id,),
         )
 

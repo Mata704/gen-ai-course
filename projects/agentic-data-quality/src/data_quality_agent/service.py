@@ -5,8 +5,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Event, Lock
+from time import monotonic
 from typing import Any
 from uuid import uuid4
 
@@ -17,7 +20,7 @@ from data_quality_agent.harness.policies import PolicyDenied, check_retry, plan_
 from data_quality_agent.harness.recovery import confirm_recovery
 from data_quality_agent.harness.team import AgentExecutionError, AgentTeam
 from data_quality_agent.corrections import parse_corrected_batch
-from data_quality_agent.persistence.actions import ActionRepository
+from data_quality_agent.persistence.actions import MAX_ACTIONS_PER_SESSION, ActionRepository
 from data_quality_agent.persistence.approvals import ApprovalRepository
 from data_quality_agent.persistence.database import DEFAULT_DATABASE, Database
 from data_quality_agent.persistence.incidents import IncidentRepository
@@ -40,6 +43,9 @@ from data_quality_agent.tools import PlatformClient
 from data_quality_agent.tools.platform_client import RemoteToolError
 
 WAREHOUSE_FILENAME = "warehouse.sqlite3"
+_ACTION_WORKERS = ThreadPoolExecutor(max_workers=2, thread_name_prefix="data-quality-action")
+_BACKGROUND_FUTURES: dict[tuple[str, int], Future[None]] = {}
+_BACKGROUND_FUTURES_LOCK = Lock()
 
 
 class PipelineService:
@@ -54,6 +60,7 @@ class PipelineService:
         self.actions = ActionRepository(self.database)
         self.approvals = ApprovalRepository(self.database)
         self.rule_changes = RuleChangeRepository(self.database)
+        self._deferred_actions: dict[int, tuple[Model | str, str]] = {}
         # By default the warehouse sits next to the control database (runs/warehouse.sqlite3).
         if warehouse_path is None:
             warehouse_path = self.database.path.parent / WAREHOUSE_FILENAME
@@ -221,6 +228,35 @@ class PipelineService:
         return pipeline.source_system if pipeline else None
 
     def retry_ingestion(self, run_id: str, *, requested_by: str, source_status: str | None) -> dict[str, Any]:
+        incident, run, pipeline, scenario, detail = self._retry_context(run_id, source_status)
+        return self._action_attempt(
+            incident.incident_id, run, pipeline, scenario, "retry_ingestion", requested_by,
+            detail=detail, request={"source_status": source_status},
+        )
+
+    def schedule_retry_ingestion(
+        self, run_id: str, *, requested_by: str, source_status: str | None, session_id: str | None,
+    ) -> dict[str, Any]:
+        incident, run, _, _, detail = self._retry_context(run_id, source_status)
+        action_id = self.actions.claim(
+            incident.incident_id, run.run_id, "retry_ingestion", requested_by,
+            request={"source_status": source_status},
+            detail="Retry agendado; à espera do resultado da ingestão.",
+            session_id=session_id,
+        )
+        return {
+            "ref": f"action:{action_id}",
+            "action_id": action_id,
+            "action": "retry_ingestion",
+            "status": "scheduled",
+            "previous_run_id": run.run_id,
+            "new_run_id": self.actions.execution_run_id(action_id),
+            "detail": detail,
+        }
+
+    def _retry_context(
+        self, run_id: str, source_status: str | None,
+    ) -> tuple[IncidentWorkflow, PipelineRun, PipelineDefinition, Scenario, str]:
         incident, run, pipeline = self._action_context(run_id)
         check_retry(
             incident_kind=run.incident.kind if run.incident else None, run=run, pipeline=pipeline,
@@ -230,21 +266,31 @@ class PipelineService:
         bundled = self._bundled_scenario(run.scenario_id)
         if bundled is None:
             raise PolicyDenied(f"The source of scenario '{run.scenario_id}' is not known; it cannot be read again.")
-        # The source is read again; the failure that stopped the previous attempt is not injected again.
         scenario = bundled.model_copy(update={"faults": [
             fault for fault in bundled.faults
             if fault.kind not in (FaultKind.SOURCE_UNAVAILABLE, FaultKind.PIPELINE_FAILURE)
         ]})
-        return self._action_attempt(
-            incident.incident_id, run, pipeline, scenario, "retry_ingestion", requested_by,
-            detail=f"Ingestão repetida: a plataforma reporta a origem como '{source_status}'.",
-            request={"source_status": source_status},
-        )
+        detail = f"Ingestão repetida: a plataforma reporta a origem como '{source_status}'."
+        return incident, run, pipeline, scenario, detail
 
-    def quarantine_failed_records(self, run_id: str, *, requested_by: str) -> dict[str, Any]:
-        incident, run, pipeline = self._action_context(run_id)
+    def _quarantine_context(
+        self, run_id: str, *, allow_waiting: bool = False, session_id: str | None = None,
+    ) -> tuple[IncidentWorkflow, PipelineRun, PipelineDefinition, Scenario, dict[int, list[str]]]:
+        incident, run, pipeline = self._action_context(run_id, allow_waiting=allow_waiting)
         held = plan_quarantine(run=run, pipeline=pipeline)
-        remaining = [record for index, record in enumerate(run.input_records) if index not in held]
+        if session_id is not None:
+            previous = [
+                action for action in self.actions.list_actions(incident.incident_id)
+                if action.session_id == session_id and action.action == "quarantine_failed_records"
+            ]
+            original = self._stored_run(previous[0].source_run_id) if previous else run
+            action_ids = {action.action_id for action in previous}
+            already_held = sum(
+                record.action_id in action_ids for record in self.actions.list_failed_records(incident.incident_id)
+            )
+            total = len(original.input_records)
+            if not total or (already_held + len(held)) / total > pipeline.remediation.max_quarantine_fraction:
+                raise PolicyDenied("The cumulative quarantine limit for this investigation would be exceeded.")
         # Data faults are already in the ingested records; only the scenario's delay still applies.
         bundled = self._bundled_scenario(run.scenario_id)
         scenario = Scenario(
@@ -252,6 +298,26 @@ class PipelineService:
             description="Automatic quarantine of the records that failed row-level rules.",
             faults=[fault for fault in (bundled.faults if bundled else []) if fault.kind == FaultKind.DELAY],
         )
+        return incident, run, pipeline, scenario, held
+
+    def schedule_quarantine(
+        self, run_id: str, *, requested_by: str, session_id: str | None,
+    ) -> dict[str, Any]:
+        incident, run, _, _, held = self._quarantine_context(run_id, session_id=session_id)
+        action_id = self.actions.claim(
+            incident.incident_id, run.run_id, "quarantine_failed_records", requested_by,
+            detail="Quarentena agendada; à espera do resultado da validação.", session_id=session_id,
+        )
+        return {
+            "ref": f"action:{action_id}", "action_id": action_id, "action": "quarantine_failed_records",
+            "status": "scheduled", "previous_run_id": run.run_id,
+            "new_run_id": self.actions.execution_run_id(action_id),
+            "detail": f"{len(held)} de {len(run.input_records)} registos a reter em quarentena.",
+        }
+
+    def quarantine_failed_records(self, run_id: str, *, requested_by: str) -> dict[str, Any]:
+        incident, run, pipeline, scenario, held = self._quarantine_context(run_id)
+        remaining = [record for index, record in enumerate(run.input_records) if index not in held]
         return self._action_attempt(
             incident.incident_id, run, pipeline, scenario, "quarantine_failed_records", requested_by,
             input_records=remaining,
@@ -263,19 +329,128 @@ class PipelineService:
         summary = self.runs.get_summary(run_id)
         return self.runs.get_pipeline(summary.pipeline_id, summary.pipeline_version) if summary else None
 
-    def _action_context(self, run_id: str) -> tuple[IncidentWorkflow, PipelineRun, PipelineDefinition]:
+    def _action_context(
+        self, run_id: str, *, allow_waiting: bool = False,
+    ) -> tuple[IncidentWorkflow, PipelineRun, PipelineDefinition]:
         incident = self.incidents.get_for_run(run_id)
         if incident is None:
             raise PolicyDenied("This run does not belong to an incident.")
         if incident.latest_run_id != run_id:
             raise PolicyDenied(f"Act only on the latest attempt of the incident ({incident.latest_run_id}).")
-        if incident.status != "investigating":
+        allowed_statuses = {"investigating"}
+        if allow_waiting:
+            allowed_statuses.add("waiting_for_action")
+        if incident.status not in allowed_statuses:
             raise PolicyDenied("Automatic actions run only during an agent investigation.")
         run = self._stored_run(run_id)
         pipeline = self._stored_pipeline(run_id)
         if pipeline is None:
             raise PolicyDenied("The pipeline definition of this run was not found.")
         return incident, run, pipeline
+
+    def _defer_scheduled_action(
+        self, result: dict[str, Any], model: Model | str, session_id: str,
+    ) -> None:
+        action_id = result.get("action_id")
+        if result.get("status") != "scheduled" or not isinstance(action_id, int):
+            raise ValueError("The scheduled action result is invalid.")
+        if action_id in self._deferred_actions:
+            raise ValueError(f"Action {action_id} was scheduled more than once in this investigation.")
+        self._deferred_actions[action_id] = (model, session_id)
+
+    def _dispatch_deferred_actions(self) -> None:
+        for action_id, (model, session_id) in list(self._deferred_actions.items()):
+            key = (str(self.database.path.resolve()), action_id)
+            ready = Event()
+            with _BACKGROUND_FUTURES_LOCK:
+                active = _BACKGROUND_FUTURES.get(key)
+                if active is not None and not active.done():
+                    raise PolicyDenied(f"Action {action_id} is already running in the background.")
+                future = _ACTION_WORKERS.submit(
+                    self._run_scheduled_action, action_id, model, session_id, ready,
+                )
+                _BACKGROUND_FUTURES[key] = future
+                ready.set()
+            del self._deferred_actions[action_id]
+
+    def is_action_in_flight(self, action_id: int) -> bool:
+        key = (str(self.database.path.resolve()), action_id)
+        with _BACKGROUND_FUTURES_LOCK:
+            future = _BACKGROUND_FUTURES.get(key)
+            return future is not None and not future.done()
+
+    def wait_for_background_actions(self, incident_id: str, *, timeout: float = 120.0) -> None:
+        """Wait for scheduled work and its agent continuation; intended for deterministic evaluation."""
+        deadline = monotonic() + timeout
+        while True:
+            actions = self.actions.list_actions(incident_id)
+            with _BACKGROUND_FUTURES_LOCK:
+                futures = [
+                    _BACKGROUND_FUTURES[(str(self.database.path.resolve()), action.action_id)]
+                    for action in actions
+                    if (str(self.database.path.resolve()), action.action_id) in _BACKGROUND_FUTURES
+                ]
+            pending = [future for future in futures if not future.done()]
+            if not pending:
+                for future in futures:
+                    future.result()
+                return
+            for future in pending:
+                future.result(timeout=max(0.0, deadline - monotonic()))
+
+    def _run_scheduled_action(
+        self, action_id: int, model: Model | str, session_id: str, ready: Event,
+    ) -> None:
+        if not ready.wait(timeout=5):
+            raise RuntimeError("The background action was not released to its worker.")
+        action = self.actions.get_action(action_id)
+        if action is None:
+            raise ValueError(f"Scheduled action {action_id} was not found.")
+        try:
+            quarantined = None
+            input_records = None
+            if action.action == "quarantine_failed_records":
+                incident, source, pipeline, scenario, held = self._quarantine_context(
+                    action.source_run_id, allow_waiting=True, session_id=action.session_id,
+                )
+                input_records = [record for index, record in enumerate(source.input_records) if index not in held]
+                quarantined = {index: (rules, source.input_records[index]) for index, rules in held.items()}
+                detail = f"{len(held)} de {len(source.input_records)} registos retidos em quarentena."
+            else:
+                incident, source, pipeline = self._action_context(action.source_run_id, allow_waiting=True)
+                source_status = action.request.get("source_status")
+                check_retry(
+                    incident_kind=source.incident.kind if source.incident else None,
+                    run=source, pipeline=pipeline,
+                    retries_done=self.actions.count_executed(incident.incident_id, "retry_ingestion"),
+                    source_status=source_status if isinstance(source_status, str) else None,
+                )
+                bundled = self._bundled_scenario(source.scenario_id)
+                if bundled is None:
+                    raise PolicyDenied(f"The source of scenario '{source.scenario_id}' is not known.")
+                scenario = bundled.model_copy(update={"faults": [
+                    fault for fault in bundled.faults
+                    if fault.kind not in (FaultKind.SOURCE_UNAVAILABLE, FaultKind.PIPELINE_FAILURE)
+                ]})
+                detail = f"Ingestão repetida: a plataforma reporta a origem como '{source_status}'."
+            result = self._execute_claimed_action(
+                action_id, incident.incident_id, source, pipeline, scenario,
+                action.action, action.requested_by, detail,
+                input_records=input_records, quarantined=quarantined,
+            )
+        except Exception as error:
+            detail = f"{type(error).__name__}: {error}"
+            self.actions.fail(action_id, detail)
+            workflow = self.incidents.get_for_run(action.source_run_id)
+            if workflow is not None and workflow.status == "waiting_for_action":
+                self.incidents.append_step(session_id, "remediation", "error", detail)
+                self.incidents.finish_session(session_id, error=detail)
+                self.incidents.set_status(
+                    workflow.incident_id, "analysis_failed", run_id=workflow.latest_run_id,
+                )
+            return
+        self.incidents.append_step(session_id, "remediation", "action", json.dumps(result))
+        self.analyze(result["new_run_id"], model, _resume_session_id=session_id)
 
     @staticmethod
     def _bundled_scenario(scenario_id: str) -> Scenario | None:
@@ -336,7 +511,10 @@ class PipelineService:
         if self.incidents.has_active_session(incident_id):
             raise PolicyDenied("An agent investigation is still active; wait before resuming the action.")
         recovered: list[dict[str, Any]] = []
-        for action in self.actions.list_interrupted(incident_id):
+        interrupted = self.actions.list_interrupted(incident_id)
+        if any(self.is_action_in_flight(action.action_id) for action in interrupted):
+            raise PolicyDenied("The automatic action is still running; wait for its result before resuming.")
+        for action in interrupted:
             source = self._stored_run(action.source_run_id)
             pipeline = self._stored_pipeline(source.run_id)
             if pipeline is None:
@@ -403,13 +581,21 @@ class PipelineService:
             self.actions.complete(
                 action.action_id, result_run_id=result.run_id, detail=detail, quarantined=quarantined,
             )
+            self._deferred_actions.pop(action.action_id, None)
+            if action.session_id is not None:
+                self.incidents.append_step(action.session_id, "remediation", "action", json.dumps({
+                    "ref": f"action:{action.action_id}", "action": action.action, "status": "executed",
+                    "new_run_id": result.run_id, "pipeline_status": result.pipeline_status.value,
+                    "quality_status": result.quality_status.value,
+                    "failed_rules": [finding.rule_id for finding in result.findings], "detail": detail,
+                }))
             recovered.append({
                 "action_id": action.action_id, "run_id": result.run_id,
                 "pipeline_status": result.pipeline_status.value,
             })
         if recovered:
             workflow = self.incidents.get_for_run(recovered[-1]["run_id"])
-            if workflow is not None and workflow.status == "investigating":
+            if workflow is not None and workflow.status in {"investigating", "waiting_for_action"}:
                 self.incidents.set_status(
                     incident_id, "analysis_failed", run_id=workflow.latest_run_id,
                 )
@@ -432,7 +618,7 @@ class PipelineService:
         return asyncio.run(read_status())
 
     def recover_stale_investigation(self, incident_id: str) -> None:
-        """Mark an abandoned agent session failed so a fresh session can continue from its checkpoint."""
+        """Recover an abandoned session or prepare a fresh one from its checkpoint."""
         recovered = self.incidents.recover_stale_sessions(
             incident_id, stale_before=datetime.now(timezone.utc) - timedelta(minutes=10),
         )
@@ -441,6 +627,7 @@ class PipelineService:
 
     def analyze(
         self, run_id: str, model: Model | str, *, on_event: EventListener | None = None,
+        _resume_session_id: str | None = None,
     ) -> OrchestrationResult:
         incident = self.incidents.get_for_run(run_id)
         if incident is None or incident.latest_run_id != run_id:
@@ -449,8 +636,35 @@ class PipelineService:
             raise ValueError("Este incidente já foi resolvido.")
         result = self._stored_run(run_id)
         resume_context = self._investigation_checkpoint(incident.incident_id)
-        session_id = str(uuid4())
-        self.incidents.start_session(session_id, run_id)
+        waiting_session = self.incidents.waiting_session_for_result(incident.incident_id, run_id)
+        if _resume_session_id is None and waiting_session is not None and any(
+            self.is_action_in_flight(action.action_id)
+            for action in self.actions.list_actions(incident.incident_id)
+            if action.session_id == waiting_session
+        ):
+            raise ValueError("A ação ainda está a concluir; aguarda antes de retomar a análise.")
+        if _resume_session_id is not None and _resume_session_id != waiting_session:
+            raise ValueError("A ação concluída não corresponde à sessão em espera.")
+        session_id = _resume_session_id or waiting_session
+        if session_id is None:
+            session_id = str(uuid4())
+            self.incidents.start_session(session_id, run_id)
+        else:
+            self.incidents.resume_session(session_id, incident.incident_id, run_id)
+        session_actions = [
+            action for action in self.actions.list_actions(incident.incident_id) if action.session_id == session_id
+        ]
+        actions_used = len(session_actions)
+        if session_actions:
+            resume_context += "\nAções guardadas nesta sessão:\n" + "\n".join(
+                f"action:{action.action_id} {action.action}: {action.status}; "
+                f"tentativa anterior={action.source_run_id}; nova tentativa={action.result_run_id}; "
+                f"{action.detail}"
+                for action in session_actions
+            )
+            resume_context += (
+                f"\nLimite de ações automáticas nesta sessão: {actions_used}/{MAX_ACTIONS_PER_SESSION}."
+            )
 
         def emit(kind: EventKind, message: str, status: StageStatus | None = None) -> None:
             event = PipelineEvent(
@@ -471,6 +685,9 @@ class PipelineService:
             async with PlatformClient() as platform:
                 team = AgentTeam(
                     model, self.runs, platform, run_id, step, executor=self, session_id=session_id,
+                    on_action_scheduled=lambda action: self._defer_scheduled_action(
+                        action, model, session_id,
+                    ),
                 )
                 outcome = await team.run(incident.incident_id, resume_context=resume_context)
                 return outcome, team.run_id
@@ -478,18 +695,25 @@ class PipelineService:
         emit(EventKind.STAGE_STARTED, "Started agent investigation.")
         try:
             outcome, latest_run_id = asyncio.run(investigate())
-            try:
-                confirmed = confirm_recovery(outcome, self._stored_run(latest_run_id))
-            except ValueError as error:
-                step("verification", "error", str(error))
-                raise
-            step("verification", "completed", json.dumps({
-                "run_id": latest_run_id,
-                "proposed_status": outcome.status,
-                "confirmed_status": confirmed.status,
-                "recovery_verified": confirmed.status == "resolved",
-            }))
-            outcome = confirmed
+            if outcome.status != "waiting_for_action":
+                if actions_used >= MAX_ACTIONS_PER_SESSION and outcome.status != "resolved":
+                    outcome = outcome.model_copy(update={
+                        "status": "unresolved",
+                        "summary": f"{outcome.summary} Limite de {MAX_ACTIONS_PER_SESSION} ações automáticas atingido.",
+                        "next_step": "Revisão humana necessária antes de iniciar outro ciclo.",
+                    })
+                try:
+                    confirmed = confirm_recovery(outcome, self._stored_run(latest_run_id))
+                except ValueError as error:
+                    step("verification", "error", str(error))
+                    raise
+                step("verification", "completed", json.dumps({
+                    "run_id": latest_run_id,
+                    "proposed_status": outcome.status,
+                    "confirmed_status": confirmed.status,
+                    "recovery_verified": confirmed.status == "resolved",
+                }))
+                outcome = confirmed
         except Exception as error:
             detail = f"{type(error).__name__}: {error}"
             self.incidents.append_step(session_id, "orchestrator", "error", detail)
@@ -505,14 +729,23 @@ class PipelineService:
             emit(EventKind.STAGE_FINISHED, f"Agent investigation failed: {detail}", StageStatus.FAILED)
             self.runs.finish_run(result)
             raise AgentExecutionError(run_id, f"A investigação dos agentes falhou: {detail}") from error
-        status = StageStatus.PENDING if outcome.status == "awaiting_correction" else StageStatus.SUCCEEDED
+        status = (
+            StageStatus.PENDING
+            if outcome.status in {"awaiting_correction", "waiting_for_action"}
+            else StageStatus.SUCCEEDED
+        )
         for stage in result.stages:
             if stage.name == StageName.AGENT_INTERVENTION:
                 stage.status = status
         emit(EventKind.STAGE_FINISHED, f"Agent investigation: {outcome.status}.", status)
-        self.incidents.finish_session(session_id, outcome=outcome)
-        self.incidents.set_status(incident.incident_id, outcome.status, run_id=latest_run_id)
+        if outcome.status == "waiting_for_action":
+            self.incidents.pause_session(session_id, incident.incident_id, latest_run_id, outcome)
+        else:
+            self.incidents.finish_session(session_id, outcome=outcome)
+            self.incidents.set_status(incident.incident_id, outcome.status, run_id=latest_run_id)
         self.runs.finish_run(result)
+        if outcome.status == "waiting_for_action":
+            self._dispatch_deferred_actions()
         return outcome
 
     def _investigation_checkpoint(self, incident_id: str, *, limit: int = 4000) -> str:

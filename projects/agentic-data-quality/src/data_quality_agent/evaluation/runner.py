@@ -111,6 +111,10 @@ def _evaluate(
         error_type = None
         try:
             run = service.run(scenario_path, agent_model=model if with_agents and case.agent else None)
+            if with_agents and run.incident is not None:
+                workflow = service.incidents.get_for_run(run.run_id)
+                if workflow is not None:
+                    service.wait_for_background_actions(workflow.incident_id)
             run_id = run.run_id
         except AgentExecutionError as error:
             error_type = type(error).__name__
@@ -258,7 +262,9 @@ def _agent_checks(
         expected=expected.expected_action_requests,
         actual=actual_action_requests,
     ))
-    sessions = service.incidents.list_sessions(run_id)
+    sessions = [
+        session for attempt_id in attempt_ids for session in service.incidents.list_sessions(attempt_id)
+    ]
     actual_roles = sorted({
         step.agent
         for session in sessions

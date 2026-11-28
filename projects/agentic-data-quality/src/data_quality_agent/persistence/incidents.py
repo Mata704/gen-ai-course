@@ -103,14 +103,15 @@ class IncidentRepository:
         with self.database.transaction() as connection:
             cursor = connection.execute(
                 "UPDATE incident_workflows SET status = 'investigating', updated_at = ? "
-                "WHERE latest_run_id = ? AND status NOT IN ('investigating', 'correcting')",
+                "WHERE latest_run_id = ? AND status IN ('awaiting_correction', 'unresolved', 'analysis_failed')",
                 (_now(), run_id),
             )
             if cursor.rowcount != 1:
                 raise ValueError("Este incidente já está em processamento ou a tentativa mudou.")
             connection.execute(
-                "INSERT INTO agent_sessions (session_id, run_id, status, started_at) VALUES (?, ?, 'running', ?)",
-                (session_id, run_id, _now()),
+                "INSERT INTO agent_sessions (session_id, run_id, status, started_at, active_since) "
+                "VALUES (?, ?, 'running', ?, ?)",
+                (session_id, run_id, _now(), _now()),
             )
 
     def append_step(self, session_id: str, agent: str, kind: str, message: str) -> None:
@@ -119,6 +120,49 @@ class IncidentRepository:
                 "INSERT INTO agent_steps (session_id, timestamp, agent, kind, message) VALUES (?, ?, ?, ?, ?)",
                 (session_id, _now(), agent, kind, message),
             )
+
+    def pause_session(self, session_id: str, incident_id: str, run_id: str, outcome: OrchestrationResult) -> None:
+        with self.database.transaction() as connection:
+            cursor = connection.execute(
+                "UPDATE incident_workflows SET status = 'waiting_for_action', updated_at = ? "
+                "WHERE incident_id = ? AND latest_run_id = ? AND status = 'investigating'",
+                (_now(), incident_id, run_id),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("O incidente mudou antes de aguardar a ação.")
+            cursor = connection.execute(
+                "UPDATE agent_sessions SET status = 'waiting', outcome_json = ? "
+                "WHERE session_id = ? AND status = 'running'", (outcome.model_dump_json(), session_id),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("A sessão não está ativa.")
+
+    def resume_session(self, session_id: str, incident_id: str, run_id: str) -> None:
+        with self.database.transaction() as connection:
+            cursor = connection.execute(
+                "UPDATE incident_workflows SET status = 'investigating', updated_at = ? "
+                "WHERE incident_id = ? AND latest_run_id = ? "
+                "AND status IN ('waiting_for_action', 'analysis_failed')",
+                (_now(), incident_id, run_id),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("O incidente não está disponível para retoma.")
+            cursor = connection.execute(
+                "UPDATE agent_sessions SET status = 'running', outcome_json = NULL, active_since = ? "
+                "WHERE session_id = ? AND status = 'waiting'", (_now(), session_id),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("A sessão não está à espera de uma ação.")
+
+    def waiting_session_for_result(self, incident_id: str, run_id: str) -> str | None:
+        with self.database.transaction() as connection:
+            row = connection.execute(
+                "SELECT s.session_id FROM agent_sessions s JOIN incident_actions a "
+                "ON a.session_id = s.session_id WHERE a.incident_id = ? AND a.result_run_id = ? "
+                "AND a.status = 'executed' AND s.status = 'waiting' ORDER BY a.action_id DESC LIMIT 1",
+                (incident_id, run_id),
+            ).fetchone()
+        return row["session_id"] if row else None
 
     def finish_session(
         self, session_id: str, *, outcome: OrchestrationResult | None = None, error: str | None = None,
@@ -132,22 +176,36 @@ class IncidentRepository:
             )
 
     def recover_stale_sessions(self, incident_id: str, *, stale_before: datetime) -> int:
-        """Close sessions abandoned by a process that stopped before recording its outcome."""
+        """Recover abandoned sessions, preserving those with a pending or completed action."""
         with self.database.transaction() as connection:
+            waiting = connection.execute(
+                "UPDATE agent_sessions SET status = 'waiting' "
+                "WHERE status = 'running' AND COALESCE(active_since, started_at) < ? "
+                "AND run_id IN (SELECT run_id FROM incident_attempts WHERE incident_id = ?) "
+                "AND EXISTS (SELECT 1 FROM incident_actions a WHERE a.session_id = agent_sessions.session_id "
+                "AND a.status IN ('running', 'executed'))",
+                (stale_before.isoformat(), incident_id),
+            ).rowcount
             cursor = connection.execute(
                 "UPDATE agent_sessions SET status = 'failed', finished_at = ?, error = ? "
-                "WHERE status = 'running' AND started_at < ? AND run_id IN "
+                "WHERE status = 'running' AND COALESCE(active_since, started_at) < ? AND run_id IN "
                 "(SELECT run_id FROM incident_attempts WHERE incident_id = ?)",
                 (_now(), "Investigation interrupted; explicitly resumed by an operator.",
                  stale_before.isoformat(), incident_id),
             )
-            if cursor.rowcount:
+            if waiting:
+                connection.execute(
+                    "UPDATE incident_workflows SET status = 'waiting_for_action', updated_at = ? "
+                    "WHERE incident_id = ? AND status = 'investigating'",
+                    (_now(), incident_id),
+                )
+            elif cursor.rowcount:
                 connection.execute(
                     "UPDATE incident_workflows SET status = 'analysis_failed', updated_at = ? "
                     "WHERE incident_id = ? AND status = 'investigating'",
                     (_now(), incident_id),
                 )
-            return cursor.rowcount
+            return waiting + cursor.rowcount
 
     def has_active_session(self, incident_id: str) -> bool:
         with self.database.transaction() as connection:

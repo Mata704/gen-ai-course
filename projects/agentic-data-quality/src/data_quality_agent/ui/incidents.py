@@ -43,7 +43,11 @@ def _render_actions(service: PipelineService, incident_id: str) -> None:
         ],
         hide_index=True, width="stretch",
     )
-    if any(action.status == "running" for action in actions):
+    resumable = [
+        action for action in actions
+        if action.status == "running" and not service.is_action_in_flight(action.action_id)
+    ]
+    if resumable:
         if st.button("Retomar ações interrompidas", key=f"recover_actions_{incident_id}"):
             try:
                 recovered = service.recover_interrupted_actions(incident_id)
@@ -55,6 +59,8 @@ def _render_actions(service: PipelineService, incident_id: str) -> None:
                     if workflow is not None:
                         st.session_state[NEXT_SELECTION_KEY] = workflow.latest_run_id
                 st.rerun()
+    elif any(action.status == "running" for action in actions):
+        st.info("A ação está em curso. A equipa continuará a análise quando o resultado chegar.")
     held = service.actions.list_failed_records(incident_id)
     if held:
         with st.expander(f"Registos falhados ({len(held)}) — SQLite de controlo; não são enviados aos agentes"):
@@ -263,6 +269,20 @@ def render_incident(service: PipelineService, result: PipelineRun, run_agents: b
         st.info("A tentativa mais recente está em processamento.")
         return
 
+    completed_action_session = service.incidents.waiting_session_for_result(incident.incident_id, latest.run_id)
+    if (
+        incident.status == "waiting_for_action" and completed_action_session is not None
+        and not any(service.is_action_in_flight(action.action_id)
+                    for action in service.actions.list_actions(incident.incident_id))
+    ):
+        if st.button("Retomar análise após ação concluída", key=f"resume_result_{incident.incident_id}"):
+            try:
+                service.analyze(latest.run_id, configured_model())
+            except (AgentExecutionError, OSError, ValueError) as error:
+                st.error(str(error))
+            else:
+                st.rerun()
+
     if incident.status == "investigating" and any(
         session.status == "running"
         for attempt in attempts
@@ -276,7 +296,7 @@ def render_incident(service: PipelineService, result: PipelineRun, run_agents: b
             else:
                 st.rerun()
 
-    busy = incident.status in ("investigating", "correcting")
+    busy = incident.status in ("investigating", "correcting", "waiting_for_action")
     if incident.status == "resolved":
         st.success("Incidente resolvido: o lote passou nas regras e o carregamento foi verificado.")
         return

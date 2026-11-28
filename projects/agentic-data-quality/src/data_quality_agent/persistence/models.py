@@ -12,7 +12,8 @@ from data_quality_agent.simulator.models import PipelineIncident, QualityStatus
 RunState = Literal["running", "succeeded", "blocked", "failed"]
 RecordStep = Literal["ingested", "transformed"]
 IncidentState = Literal[
-    "awaiting_correction", "investigating", "correcting", "resolved", "unresolved", "analysis_failed",
+    "awaiting_correction", "investigating", "correcting", "waiting_for_action", "resolved", "unresolved",
+    "analysis_failed",
 ]
 
 
@@ -58,7 +59,7 @@ class IncidentWorkflow(BaseModel):
 class AgentSession(BaseModel):
     session_id: str
     run_id: str
-    status: Literal["running", "completed", "failed"]
+    status: Literal["running", "waiting", "completed", "failed"]
     started_at: datetime
     finished_at: datetime | None
     outcome: dict[str, Any] | None
@@ -102,6 +103,7 @@ class IncidentAction(BaseModel):
     request: dict[str, Any]
     requested_at: datetime
     finished_at: datetime | None
+    session_id: str | None = None
 
 
 class FailedRecord(BaseModel):

@@ -28,7 +28,7 @@ def test_migration_moves_legacy_quarantine_rows_to_failed_records(tmp_path: Path
         old_table = connection.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'quarantined_records'"
         ).fetchone()
-    assert migrated.schema_version == 9
+    assert migrated.schema_version == 10
     assert row["source_run_id"] == "old-run"
     assert row["record_json"] == '{"id":"failed"}'
     assert row["status"] == "held"
@@ -139,7 +139,7 @@ def test_interrupted_action_recovery_reuses_the_same_run_and_delivery(tmp_path: 
     )
     with service.database.transaction() as connection:
         connection.execute(
-            "UPDATE agent_sessions SET started_at = '2000-01-01T00:00:00+00:00' "
+            "UPDATE agent_sessions SET active_since = '2000-01-01T00:00:00+00:00' "
             "WHERE session_id = 'interrupted'",
         )
         connection.execute(

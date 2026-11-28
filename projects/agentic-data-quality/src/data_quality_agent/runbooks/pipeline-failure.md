@@ -18,8 +18,9 @@ applies_to: incident:pipeline_failure
 - A failure in the pipeline itself or in the destination.
 
 ## Possible remediation
-- Source reported available: `retry_ingestion` runs the ingestion again as a new attempt, within
-  the pipeline's retry budget (policy checked in code). Ask the reviewer to verify the new attempt.
+- Source reported available: `retry_ingestion` schedules a new attempt within the pipeline's retry
+  budget (policy checked in code). The agent session yields; the service resumes the investigation
+  with the result when ingestion completes.
 - Source still down or budget used up: do not retry; escalate to the source owner.
 
 ## Recovered when

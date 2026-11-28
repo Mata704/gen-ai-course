@@ -149,7 +149,7 @@ agentes: só regras, contagens, posições de linhas, perfis e logs.
 | Sub-agent | Tools locais (o que aconteceu na pipeline) | Tools MCP (o que diz a origem) | Estado |
 |---|---|---|---|
 | Investigation | Regras, findings, perfil, resumo, logs, histórico, comparação com sucesso, incidente, runbook e memória. | Contrato, alterações de esquema, estado da origem e incidentes da origem. | Disponível |
-| Remediação | Incidente e runbook; ações `retry_ingestion` (repetir a leitura) e `quarantine_failed_records` (reter poucos registos inválidos e entregar o resto). | Estado da origem e incidentes da origem. | Disponível; a política das ações é verificada em código |
+| Remediação | Incidente e runbook; `retry_ingestion` agenda uma nova leitura e `quarantine_failed_records` retém poucos registos inválidos. | Estado da origem e incidentes da origem. | Disponível; a política das ações é verificada em código |
 | Orquestrador | Nenhuma tool de dados; recebe um resumo curto do incidente e delega. | — | Disponível |
 
 Uma falha na pipeline ou numa ferramenta também deve ser apresentada como tal.
@@ -249,7 +249,8 @@ nas tools; uma resolução exige qualidade e entrega verificadas.
 
 O agente de remediação pode pedir retry ou quarentena automáticos. O serviço
 verifica em código o tipo/status da execução, orçamento de retry, estado da
-origem ou limite e regras da pipeline. A aprovação humana não é usada para
+origem ou limite e regras da pipeline. As duas ações são agendadas em segundo
+plano e a sessão lógica fica em espera. A aprovação humana não é usada para
 contornar estas políticas.
 
 Libertar ou descartar uma linha falhada segue outro fluxo: uma pessoa cria um
@@ -279,6 +280,13 @@ guarda o estado proposto e o confirmado. Uma proposta `resolved` sem recuperaç�
 
 Se a ação falhar, se os dados continuarem incorretos ou se não for possível
 confirmar o efeito, o problema permanecerá por resolver.
+
+Quando o resultado chega, o serviço retoma a mesma sessão lógica com o
+histórico e as ações guardadas. Se o Data Quality falhar de novo, Investigation
+analisa os novos findings antes de Remediation decidir o próximo passo. Para
+evitar ciclos, a sessão permite no máximo três ações automáticas; se não houver
+recuperação, termina por resolver e pede revisão humana. A quarentena acumulada
+nessa sessão também não pode exceder a fração permitida para o lote inicial.
 
 ### Passo 7 — Mostrar e guardar o histórico
 
@@ -373,17 +381,20 @@ dados externos.
 As instruções de instalação, execução e teste estão no [README](README.md).
 Já existem os agentes, a investigação de incidentes e a submissão de
 correções no frontend, com ficheiro ou texto JSON. O agente de remediação já
-pode repetir uma ingestão falhada quando a origem está disponível e pôr em
-quarentena poucos registos inválidos (até 5 %), entregando o resto; ambas as
-ações criam uma nova tentativa que volta a passar pelo gate. A interface
+pode agendar uma nova ingestão quando a origem está disponível ou uma
+quarentena de poucos registos inválidos (até 5 %). A sessão lógica fica em
+espera sem manter os agentes ativos e é retomada quando chega o resultado.
+A nova tentativa volta a passar pelo gate. A interface
 também permite retomar ações ou investigações interrompidas e criar pedidos de
 aprovação de disposição de linhas ou alteração dos thresholds permitidos.
 Durante a investigação, os especialistas consultam memória ativa da pipeline e
 podem guardar notas com evidência/validade.
 
-Retomar uma investigação interrompida inicia uma sessão nova: o serviço
-reconstrói contexto a partir dos passos guardados, mas não restaura o estado
-volátil do modelo (como tarefas, orçamento ou perguntas pendentes). Os nomes e
+O serviço reconstrói o contexto a partir dos passos e ações guardados, mas não
+restaura as mensagens internas nem o estado volátil dos agentes (como tarefas,
+orçamento de delegações ou perguntas pendentes). Após uma paragem do processo,
+a recuperação é manual; uma investigação sem ação associada é reiniciada numa
+sessão nova. Os nomes e
 a checkbox das aprovações são autorrelatados e não autenticam utilizadores.
 
 O projeto usa dados fictícios. Os agentes usam a configuração OpenAI do curso

@@ -133,8 +133,8 @@ tools locais, MCP, orquestração PydanticAI, ações limitadas, aprovações lo
 memória, UI e avaliação determinística. A resolução continua condicionada a
 verificação em código. A identidade nas aprovações não é autenticada; a
 avaliação semântica é estruturada por categorias, não avalia a qualidade do
-texto livre; e a retoma de uma investigação cria uma sessão nova com contexto
-reconstruído, sem restaurar o estado volátil anterior.
+texto livre; e a retoma usa contexto reconstruído, sem restaurar o estado
+volátil anterior. A sessão lógica é preservada ao aguardar uma ação.
 
 ## 6. Arquitetura-alvo
 
@@ -182,7 +182,7 @@ flowchart TB
 |---|---|
 | Pipeline e persistência | Simulador determinístico, execuções/incidentes em SQLite e destino separado; correções mantêm as regras originais. |
 | Agentes e tools | Orquestrador e Investigation/Remediation com contratos Pydantic, gateway comum, catálogo allowlist, pinning MCP e auditoria. |
-| Ações e aprovações | Retry/quarentena e aprovações locais com verificação em código; solicitante e decisor são autorrelatados, sem autenticação. |
+| Ações e aprovações | Retry e quarentena correm em segundo plano; a mesma sessão lógica fica em espera e retoma com o resultado. O limite é de três ações por sessão e a quarentena acumulada respeita a fração do lote inicial. A fila é local ao processo; se este parar, a retoma é manual. Os nomes de solicitante/decisor não são autenticados. |
 | Retoma | Ações interrompidas reutilizam a chave de execução; investigações antigas são encerradas e reiniciadas com até 4.000 caracteres de contexto reconstruído, não com o estado completo da equipa. |
 | Avaliação | Casos determinísticos, checks tipados de causa/evidência/incerteza e trajetória, divididos em `development` e `held_out`; qualidade do texto livre e comparação ampla de modelos ficam pendentes. |
 | UI e observabilidade | Streamlit, eventos/logs persistidos, histórico, telemetria e interface local para aprovações. |
@@ -510,9 +510,10 @@ completa:
   recusado.
 - **Verificação:** o workflow não termina como resolvido até a leitura do
   estado confirmar os critérios configurados.
-- **Retoma:** ações interrompidas reutilizam a chave de execução; investigações
-  são reiniciadas em sessão nova a partir de contexto reconstruído. A
-  restauração completa do estado volátil da equipa ainda não está implementada.
+- **Retoma:** ações interrompidas reutilizam a chave de execução; a sessão lógica
+  que aguarda uma ação retoma com contexto reconstruído. Investigações
+  interrompidas sem ação associada iniciam nova sessão. A restauração completa
+  do estado volátil da equipa ainda não está implementada.
 - **Memória:** registos inválidos por escopo ou validade não influenciam o
   diagnóstico; correções preservam proveniência e histórico auditável.
 - **MCP:** somente ferramentas permitidas são visíveis e executáveis; chamadas
@@ -551,7 +552,7 @@ quando aplicável.
 | 2. Persistência e harness | SQLite, repositórios, execuções/incidentes, eventos e testes sem modelo. | Implementada. |
 | 3. Tools e runbooks | Catálogo limitado, consultas, runbooks e ações simuladas verificáveis/idempotentes. | Implementada. |
 | 4. Agentes | Investigation, Remediation e orquestrador com contratos testáveis. | Implementada. |
-| 5. Segurança e recuperação | Políticas, auditoria, aprovações locais, checkpoints e retoma. | Parcial: aprovações não autenticam identidades; retoma de investigação reconstrói contexto em sessão nova. |
+| 5. Segurança e recuperação | Políticas, auditoria, aprovações locais, checkpoints e retoma. | Parcial: aprovações não autenticam identidades; a retoma reconstrói contexto, sem restaurar o estado volátil dos agentes. |
 | 6. MCP e memória | Servidor MCP no gateway comum, ferramentas fixadas por hash e memória com proveniência/validade. | Implementada. |
 | 7. UI e avaliação | Streamlit, histórico, telemetria, avaliação e documentação. | Implementada; qualidade semântica do texto livre e comparação ampla de modelos pendentes. |
 | 8. Qualidade local | Ruff, verificação do lock, testes e build. | Configurada para execução local; este projeto não usa workflows do GitHub. |

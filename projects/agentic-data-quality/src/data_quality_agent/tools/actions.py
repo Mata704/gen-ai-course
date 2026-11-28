@@ -15,7 +15,15 @@ class ActionExecutor(Protocol):
 
     def retry_ingestion(self, run_id: str, *, requested_by: str, source_status: str | None) -> dict[str, Any]: ...
 
+    def schedule_retry_ingestion(
+        self, run_id: str, *, requested_by: str, source_status: str | None, session_id: str | None,
+    ) -> dict[str, Any]: ...
+
     def quarantine_failed_records(self, run_id: str, *, requested_by: str) -> dict[str, Any]: ...
+
+    def schedule_quarantine(
+        self, run_id: str, *, requested_by: str, session_id: str | None,
+    ) -> dict[str, Any]: ...
 
 
 SourceStatusReader = Callable[[str], Awaitable[dict[str, Any]]]
@@ -24,29 +32,37 @@ SourceStatusReader = Callable[[str], Awaitable[dict[str, Any]]]
 class RemediationActions:
     def __init__(
         self, executor: ActionExecutor, *,
-        requested_by: str = "remediation", on_executed: Callable[[dict[str, Any]], None] | None = None,
+        requested_by: str = "remediation",
+        session_id: str | None = None,
+        on_action_result: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.executor = executor
         self.requested_by = requested_by
-        self.on_executed = on_executed
+        self.session_id = session_id
+        self.on_action_result = on_action_result
         self._source_status_reader: SourceStatusReader | None = None
 
     def set_source_status_reader(self, reader: SourceStatusReader) -> None:
         self._source_status_reader = reader
 
     async def retry_ingestion(self, run_id: str) -> dict[str, Any]:
-        """Run the ingestion of a failed attempt again, as a new attempt of the same incident.
-        Allowed only if the producing team reports the source as available on the Orders Platform and
-        the pipeline's retry budget is not used up. Returns the new attempt and its status."""
+        """Schedule a new ingestion attempt and return without waiting for its result.
+        The team resumes when the result is available."""
         status = await self._source_status(run_id)
-        return self._done(self.executor.retry_ingestion(run_id, requested_by=self.requested_by, source_status=status))
+        return self._done(
+            self.executor.schedule_retry_ingestion(
+                run_id, requested_by=self.requested_by, source_status=status, session_id=self.session_id,
+            ),
+        )
 
     async def quarantine_failed_records(self, run_id: str) -> dict[str, Any]:
         """Hold back only the records of a blocked attempt that failed row-level rules, and process the
-        rest as a new attempt that goes through every quality rule again before delivery. Allowed only
+        rest as a scheduled attempt that goes through every quality rule again before delivery. Allowed only
         within the pipeline's quarantine limit and if no failed rule concerns the whole batch.
-        Held-back records are kept for people to review. Returns the new attempt and the counts."""
-        return self._done(self.executor.quarantine_failed_records(run_id, requested_by=self.requested_by))
+        Held-back records are kept for people to review. Returns the pending action."""
+        return self._done(self.executor.schedule_quarantine(
+            run_id, requested_by=self.requested_by, session_id=self.session_id,
+        ))
 
     async def _source_status(self, run_id: str) -> str | None:
         system = self.executor.source_system(run_id)
@@ -59,6 +75,6 @@ class RemediationActions:
         return status if isinstance(status, str) else None
 
     def _done(self, result: dict[str, Any]) -> dict[str, Any]:
-        if self.on_executed is not None:
-            self.on_executed(result)
+        if self.on_action_result is not None:
+            self.on_action_result(result)
         return result
