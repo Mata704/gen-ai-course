@@ -598,6 +598,38 @@ alteração de regras e validação mais ampla do filtro de dados pessoais.
 - 42 testes relacionados passaram (agentes, avaliação, UI e ações), sem chamadas
   reais à OpenAI. Compilação e verificação de whitespace concluídas.
 
+## 2026-11-28 — Avaliação, retoma e preparação para repositório independente
+
+### Feito
+
+- Os relatórios de Investigation classificam a causa observada e os tipos de
+  incerteza com códigos tipados. A avaliação liga tools citadas às chamadas
+  auditadas e verifica causas, evidência, incerteza e pedidos de ação,
+  incluindo ações bloqueadas.
+- Os seis casos estão divididos em `development` e `held_out`; o CLI permite
+  executar cada conjunto separadamente. A avaliação usa expectativas
+  determinísticas e não um LLM como juiz do texto livre.
+- A retoma de investigação está documentada como uma sessão nova com contexto
+  reconstruído. Um teste cobre o reinício após checkpoint; o teste existente
+  de ações cobre recuperação após efeito persistido.
+- A aprovação local ficou explicitamente descrita como autorrelato, sem
+  autenticação ou valor como controlo de acesso.
+- Configurado Ruff para validação local de estilo e erros estáticos. Não foi
+  criada uma workflow do GitHub para este projeto.
+- A proposta arquitetural passou a distinguir objetivo-alvo, estado
+  implementado e trabalho pendente.
+
+### Ainda por fazer
+
+Autenticação real (apenas se o âmbito deixar de ser estritamente local),
+restauro durável do estado completo da equipa, comparação ampla de modelos e
+avaliação da qualidade do texto livre do diagnóstico.
+
+### Validação
+
+- `uv sync --locked --extra dev`, `ruff check src tests`, os 112 testes de
+  `pytest` e `uv build` passaram em Python 3.14.6.
+
 ## Próximos registos
 
 Adicionar uma nova secção datada quando um marco for concluído. Atualizar este

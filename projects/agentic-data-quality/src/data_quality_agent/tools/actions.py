@@ -6,10 +6,8 @@ return its status and counts, never records.
 """
 
 # No `from __future__ import annotations`: pydantic's validate_call reads these annotations at runtime.
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any, Protocol
-
-from data_quality_agent.tools.platform_client import PlatformClient, RemoteToolError
 
 
 class ActionExecutor(Protocol):
@@ -20,15 +18,21 @@ class ActionExecutor(Protocol):
     def quarantine_failed_records(self, run_id: str, *, requested_by: str) -> dict[str, Any]: ...
 
 
+SourceStatusReader = Callable[[str], Awaitable[dict[str, Any]]]
+
+
 class RemediationActions:
     def __init__(
-        self, executor: ActionExecutor, platform: PlatformClient | None, *,
+        self, executor: ActionExecutor, *,
         requested_by: str = "remediation", on_executed: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.executor = executor
-        self.platform = platform
         self.requested_by = requested_by
         self.on_executed = on_executed
+        self._source_status_reader: SourceStatusReader | None = None
+
+    def set_source_status_reader(self, reader: SourceStatusReader) -> None:
+        self._source_status_reader = reader
 
     async def retry_ingestion(self, run_id: str) -> dict[str, Any]:
         """Run the ingestion of a failed attempt again, as a new attempt of the same incident.
@@ -46,12 +50,13 @@ class RemediationActions:
 
     async def _source_status(self, run_id: str) -> str | None:
         system = self.executor.source_system(run_id)
-        if system is None or self.platform is None or "get_source_status" not in self.platform.pinned:
+        if system is None or self._source_status_reader is None:
             return None
-        try:
-            return (await self.platform.call("get_source_status", {"system_id": system})).get("status")
-        except RemoteToolError:
+        result = await self._source_status_reader(system)
+        if "error" in result or result.get("status") == "blocked":
             return None
+        status = result.get("status")
+        return status if isinstance(status, str) else None
 
     def _done(self, result: dict[str, Any]) -> dict[str, Any]:
         if self.on_executed is not None:

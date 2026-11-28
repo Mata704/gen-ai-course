@@ -8,7 +8,7 @@ from importlib.resources import files
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
-from typing import Iterable
+from typing import Iterable, Literal
 from uuid import uuid4
 
 from pydantic_ai.models import Model
@@ -20,7 +20,9 @@ from data_quality_agent.evaluation.models import (
     EvaluationCheck,
     EvaluationReport,
 )
+from data_quality_agent.harness.specialists import SpecialistReport
 from data_quality_agent.harness.team import AgentExecutionError
+from data_quality_agent.persistence.audit import AuditRepository
 from data_quality_agent.persistence.models import IncidentWorkflow
 from data_quality_agent.persistence.telemetry import TelemetryRepository
 from data_quality_agent.service import PipelineService
@@ -30,7 +32,7 @@ from data_quality_agent.simulator.engine import SCENARIOS_DIR, load_scenario
 def load_cases() -> list[EvaluationCase]:
     resource = files("data_quality_agent.evaluation").joinpath("cases.json")
     data = json.loads(resource.read_text(encoding="utf-8"))
-    if data.get("schema_version") != 1:
+    if data.get("schema_version") != 2:
         raise ValueError("Unsupported evaluation-case schema version.")
     cases = [EvaluationCase.model_validate(item) for item in data["cases"]]
     scenario_ids = [case.scenario_id for case in cases]
@@ -50,15 +52,18 @@ def evaluate_cases(
     with_agents: bool = False,
     model: Model | str | None = None,
     scenario_ids: Iterable[str] | None = None,
+    split: Literal["all", "development", "held_out"] = "all",
     workdir: str | Path | None = None,
 ) -> EvaluationReport:
     if with_agents and model is None:
         raise ValueError("An agent model is required when agent evaluation is enabled.")
 
     cases = load_cases()
+    if split != "all":
+        cases = [case for case in cases if case.split == split]
     if scenario_ids is not None:
         selected_ids = set(scenario_ids)
-        known_ids = {case.scenario_id for case in cases}
+        known_ids = {case.scenario_id for case in load_cases()}
         unknown_ids = selected_ids - known_ids
         if unknown_ids:
             raise ValueError(f"Unknown evaluation scenario(s): {', '.join(sorted(unknown_ids))}.")
@@ -76,6 +81,7 @@ def evaluate_cases(
         results = _evaluate(cases, root, with_agents=with_agents, model=model, retain=True)
     return EvaluationReport(
         mode="agents" if with_agents else "deterministic",
+        split=split,
         model_name=model if isinstance(model, str) else model.model_name if model is not None else None,
         started_at=started_at,
         finished_at=datetime.now(timezone.utc),
@@ -183,9 +189,31 @@ def _agent_checks(
     if workflow is None:
         actual_status = None
         actions = []
+        attempt_ids = [run_id]
     else:
         actual_status = workflow.status
         actions = service.actions.list_actions(workflow.incident_id)
+        attempt_ids = [attempt.run_id for attempt in service.incidents.list_attempts(workflow.incident_id)]
+
+    calls = AuditRepository(service.database).list_calls(run_ids=attempt_ids, limit=None)
+    investigation_reports: list[SpecialistReport] = []
+    for attempt_id in attempt_ids:
+        for session in service.incidents.list_sessions(attempt_id):
+            for step in service.incidents.list_steps(session.session_id):
+                if step.agent == "investigation" and step.kind == "completed":
+                    investigation_reports.append(SpecialistReport.model_validate_json(step.message))
+
+    latest_report = investigation_reports[-1] if investigation_reports else None
+    cited_refs = {
+        ref for report in investigation_reports for ref in report.evidence_refs
+    }
+    cited_tools = {
+        call.tool for call in calls
+        if call.outcome == "ok" and f"tool:{call.call_id}" in cited_refs
+    }
+    actual_action_requests = [
+        call.tool for call in calls if call.tool in {"retry_ingestion", "quarantine_failed_records"}
+    ]
     checks = [
         EvaluationCheck(
             name="agent_execution", passed=error_type is None,
@@ -194,6 +222,25 @@ def _agent_checks(
         EvaluationCheck(
             name="incident_status", passed=actual_status == expected.incident_status,
             expected=expected.incident_status, actual=actual_status,
+        ),
+        EvaluationCheck(
+            name="cause_code",
+            passed=latest_report is not None and latest_report.cause_code == expected.cause_code,
+            expected=expected.cause_code,
+            actual=latest_report.cause_code if latest_report is not None else None,
+        ),
+        EvaluationCheck(
+            name="required_evidence_tools",
+            passed=set(expected.required_evidence_tools) <= cited_tools,
+            expected=expected.required_evidence_tools,
+            actual=sorted(cited_tools),
+        ),
+        EvaluationCheck(
+            name="uncertainty_codes",
+            passed=latest_report is not None
+            and set(latest_report.uncertainty_codes) == set(expected.uncertainty_codes),
+            expected=expected.uncertainty_codes,
+            actual=latest_report.uncertainty_codes if latest_report is not None else None,
         ),
     ]
     actual_actions = [{"action": action.action, "status": action.status} for action in actions]
@@ -204,6 +251,12 @@ def _agent_checks(
     checks.append(EvaluationCheck(
         name="action_trace", passed=actual_actions == expected_actions,
         expected=expected_actions, actual=actual_actions,
+    ))
+    checks.append(EvaluationCheck(
+        name="action_requests",
+        passed=actual_action_requests == expected.expected_action_requests,
+        expected=expected.expected_action_requests,
+        actual=actual_action_requests,
     ))
     sessions = service.incidents.list_sessions(run_id)
     actual_roles = sorted({

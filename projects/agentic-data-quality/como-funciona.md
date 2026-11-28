@@ -283,9 +283,9 @@ confirmar o efeito, o problema permanecerá por resolver.
 ### Passo 7 — Mostrar e guardar o histórico
 
 A interface Streamlit serve para iniciar o processo, escolher o cenário e ver
-logs e métricas. Mostra a execução como um workflow do GitHub Actions: as
-etapas em fila, a etapa em curso a amarelo e as concluídas, falhadas ou
-ignoradas, cada uma com os seus logs. **Esta parte já existe.**
+logs e métricas. Mostra a execução como um fluxo de etapas: as etapas em fila,
+a etapa em curso a amarelo e as concluídas, falhadas ou ignoradas, cada uma
+com os seus logs. **Esta parte já existe.**
 
 O histórico de execuções já é lido de SQLite. A intervenção apresenta também
 os passos dos agentes e as tools usadas. As investigações e as tentativas de
@@ -356,7 +356,7 @@ regras originais, sem repetir as falhas sintéticas.
 | 4. Agentes | Criar o orquestrador e os sub-agents especialistas com PydanticAI. | **Disponíveis**, com o harness em `harness/` (um ficheiro por agente), tools filtradas, outputs tipados e verificação de evidências. |
 | 5. Segurança e retoma | Aplicar permissões, aprovações, registo de decisões e recuperação após interrupções. | **Allowlist, políticas, aprovações de disposições/thresholds e retoma idempotente disponíveis**; autenticação real por fazer. |
 | 6. MCP e memória | Integrar ferramentas MCP locais e memória com origem e validade. | **Servidor MCP e memória por pipeline com proveniência/expiração disponíveis.** |
-| 7. Interface e avaliação completa | Interface Streamlit para iniciar, escolher cenários e ver logs e métricas; testar o fluxo de ponta a ponta. | **Interface e harness de avaliação disponíveis**; comparação ampla entre modelos e avaliação semântica do diagnóstico por fazer. |
+| 7. Interface e avaliação completa | Interface Streamlit para iniciar, escolher cenários e ver logs e métricas; testar o fluxo de ponta a ponta. | **Interface e avaliação estruturada disponíveis**, com casos de desenvolvimento e regressão reservada; comparação ampla entre modelos e avaliação da qualidade do texto livre por fazer. |
 
 As fases serão validadas com testes à medida que forem construídas. A descrição
 mais técnica está na [proposta de arquitetura](proposta-arquitetura.md).
@@ -380,6 +380,11 @@ também permite retomar ações ou investigações interrompidas e criar pedidos
 aprovação de disposição de linhas ou alteração dos thresholds permitidos.
 Durante a investigação, os especialistas consultam memória ativa da pipeline e
 podem guardar notas com evidência/validade.
+
+Retomar uma investigação interrompida inicia uma sessão nova: o serviço
+reconstrói contexto a partir dos passos guardados, mas não restaura o estado
+volátil do modelo (como tarefas, orçamento ou perguntas pendentes). Os nomes e
+a checkbox das aprovações são autorrelatados e não autenticam utilizadores.
 
 O projeto usa dados fictícios. Os agentes usam a configuração OpenAI do curso
 e estão desligados por omissão: ativá-los implica enviar ao fornecedor

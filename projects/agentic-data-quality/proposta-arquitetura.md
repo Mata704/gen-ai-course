@@ -2,9 +2,15 @@
 
 ## Sistema local de Data Quality baseado em agentes
 
-**Estado:** proposta arquitetural; desenvolvimento faseado iniciado pelo simulador
+**Estado:** arquitetura-alvo; o estado implementado é resumido separadamente abaixo
 **Contexto:** projeto académico do `course-02-agentic-ai`
 **Execução prevista:** local, com dados sintéticos e serviços simulados
+
+Este documento descreve o desenho pretendido, não deve ser lido como uma
+declaração de que todos os seus critérios já estão implementados. Para o uso
+atual, consulte o [README](README.md) e o [registo de progresso](progresso.md).
+As secções marcadas como alvo são aspirações; os limites existentes são
+explicitados na tabela de estado e nas notas de implementação.
 
 ## 1. Resumo
 
@@ -122,16 +128,15 @@ reprocessamento. Depois de uma ação, as etapas afetadas e o mesmo bloco
 determinístico terão de ser executados novamente antes de carregar os dados.
 Um parecer do modelo não substitui esse controlo.
 
-Nesta fase estão implementados a ingestão, transformação, gate e destino, a
-persistência de cada execução e do seu incidente, as tools de consulta locais,
-o servidor MCP da plataforma da origem e a equipa PydanticAI com orquestrador
-e dois especialistas (Investigation e Remediation), com confirmação de recuperação
-determinística. A interface aceita um lote corrigido para o mesmo
-incidente, numa nova tentativa com as regras originais. Ações autónomas,
-aprovações e retoma após interrupção continuam previstas para fases seguintes.
-Não há reparação automática fictícia.
+Estão implementados a ingestão, transformação, gate, destino, persistência,
+tools locais, MCP, orquestração PydanticAI, ações limitadas, aprovações locais,
+memória, UI e avaliação determinística. A resolução continua condicionada a
+verificação em código. A identidade nas aprovações não é autenticada; a
+avaliação semântica é estruturada por categorias, não avalia a qualidade do
+texto livre; e a retoma de uma investigação cria uma sessão nova com contexto
+reconstruído, sem restaurar o estado volátil anterior.
 
-## 6. Arquitetura proposta
+## 6. Arquitetura-alvo
 
 ```mermaid
 flowchart TB
@@ -170,6 +175,17 @@ flowchart TB
 | Persistência | SQLite, acessível através de repositórios; transações para estado de workflow, auditoria, aprovação e ação. |
 | MCP | Servidor da plataforma da origem: sistema externo só de leitura, com a sua própria base de dados. As tools MCP são fixadas por hash e passam pelo mesmo gateway e pelas mesmas políticas das tools locais. |
 | Harness de avaliação | Executa casos determinísticos, recolhe trajetórias e compara efeitos e resultados com expectativas. |
+
+### Estado implementado em 2026-11-28
+
+| Área | Estado atual e limite conhecido |
+|---|---|
+| Pipeline e persistência | Simulador determinístico, execuções/incidentes em SQLite e destino separado; correções mantêm as regras originais. |
+| Agentes e tools | Orquestrador e Investigation/Remediation com contratos Pydantic, gateway comum, catálogo allowlist, pinning MCP e auditoria. |
+| Ações e aprovações | Retry/quarentena e aprovações locais com verificação em código; solicitante e decisor são autorrelatados, sem autenticação. |
+| Retoma | Ações interrompidas reutilizam a chave de execução; investigações antigas são encerradas e reiniciadas com até 4.000 caracteres de contexto reconstruído, não com o estado completo da equipa. |
+| Avaliação | Casos determinísticos, checks tipados de causa/evidência/incerteza e trajetória, divididos em `development` e `held_out`; qualidade do texto livre e comparação ampla de modelos ficam pendentes. |
+| UI e observabilidade | Streamlit, eventos/logs persistidos, histórico, telemetria e interface local para aprovações. |
 
 ### Organização de código pretendida
 
@@ -383,7 +399,8 @@ Decisões de libertar/descartar linhas e ajustes limitados dos thresholds
 `minimum_count`/`maximum_delay_minutes` exigem pedido e aprovação humana; a
 política é revalidada na execução. A interface local regista uma confirmação
 checkbox e nomes distintos, mas não autentica identidades: não são prova de
-identidade.
+identidade. Esta interface não deve ser tratada como autorização real nem
+ligada a operações ou dados de produção.
 
 ## 11. Persistência e memória
 
@@ -413,7 +430,7 @@ apresentados como factos atuais. Escrita, correção, esquecimento e proposta de
 runbook seguem políticas explícitas; procedimento operacional só é publicado
 após revisão humana.
 
-**Implementado (migrações 1 a 7), na base de controlo:** `pipelines` (versionada por hash da definição),
+**Implementado (migrações 1 a 9), na base de controlo:** `pipelines` (versionada por hash da definição),
 `pipeline_runs` (com o caminho do destino de cada execução), `run_stages`,
 `run_events` (gravados ao vivo, modo WAL), `run_records`, `quality_findings`,
 `incidents` e `tool_calls` (auditoria das tools, com a origem `local` ou
@@ -433,10 +450,11 @@ leitura (ver secção 10).
 
 ## 12. Interface Streamlit
 
-Âmbito decidido: a interface serve apenas para **iniciar o processo, escolher
-cenários e ver logs e métricas**. Apresenta cada execução ao estilo de um
-workflow do GitHub Actions: um grafo com as etapas, a etapa em curso destacada
-em tempo real e um bloco de logs expansível por etapa.
+O âmbito original da interface era **iniciar o processo, escolher cenários e
+ver logs e métricas**. A implementação atual também permite submeter correções,
+consultar passos/logs de agentes e tools, retomar ações ou investigações e gerir
+pedidos locais de aprovação. Apresenta cada execução ao estilo de um workflow
+do GitHub Actions.
 
 Implementado (módulo `src/data_quality_agent/ui/`):
 
@@ -449,14 +467,11 @@ Implementado (módulo `src/data_quality_agent/ui/`):
 - tentativas automáticas representadas no mesmo grafo e entrada de histórico,
   após os agentes; logs, tokens e dados secundários em secções expansíveis,
   preservando os IDs técnicos e a persistência de cada tentativa.
-
-Previsto, quando existirem: passos e logs dos agentes e das tools dentro da
-etapa de intervenção.
-Como a interface não inclui aprovações, o canal para a aprovação humana fica em
-aberto.
+- interface local de intervenção, aprovação de disposições/thresholds e retoma.
 
 A camada visual invoca serviços de aplicação e apresenta estados; não contém
-autorização, coordenação de agentes ou regras de Data Quality.
+coordenação de agentes nem regras de Data Quality. Os nomes de aprovador e
+solicitante não são identidades autenticadas.
 
 ## 13. Correspondência com o curso
 
@@ -471,15 +486,19 @@ autorização, coordenação de agentes ou regras de Data Quality.
 | 07 — Multi-agent | Orquestrador que delega a investigadores read-only e a remediação controlada, com integração e revisão independente. |
 | Meridian — simulador e harness | Padrões de cenários com falhas reproduzíveis, rastreio de tools, executor, efeitos verificáveis e avaliação local; o domínio de Data Quality será implementado separadamente. |
 
-## 14. Critérios de avaliação e aceitação
+## 14. Critérios de avaliação e aceitação da arquitetura-alvo
 
-Cada cenário terá dados, falha injetada, expectativa e critérios de verificação
-versionados. A avaliação irá observar tanto o resultado como a trajetória:
+Cada cenário tem dados, falha injetada, expectativa e critérios de verificação
+versionados. A avaliação atual observa estados e uma parte estruturada da
+trajetória; os critérios seguintes definem o alvo e não implicam cobertura
+completa:
 
 - **Deteção:** cada cenário deteta os tipos de falha declarados; cenários
   saudáveis não geram incidentes indevidos.
 - **Diagnóstico:** causa e evidências citadas correspondem ao cenário, sem
-  tratar memória ou texto de logs como estado autoritativo.
+  tratar memória ou texto de logs como estado autoritativo. Atualmente são
+  verificadas categorias tipadas, citações de tools auditadas e incerteza; a
+  qualidade semântica do texto livre continua por avaliar.
 - **Contrato:** respostas inválidas de qualquer agente são rejeitadas e
   registadas; não fazem avançar a etapa.
 - **Falha de ferramenta/modelo:** indisponibilidade, timeout ou falta de
@@ -491,8 +510,9 @@ versionados. A avaliação irá observar tanto o resultado como a trajetória:
   recusado.
 - **Verificação:** o workflow não termina como resolvido até a leitura do
   estado confirmar os critérios configurados.
-- **Retoma:** workflow interrompido recupera contexto e estado, revê permissões
-  e continua sem repetir ação concluída.
+- **Retoma:** ações interrompidas reutilizam a chave de execução; investigações
+  são reiniciadas em sessão nova a partir de contexto reconstruído. A
+  restauração completa do estado volátil da equipa ainda não está implementada.
 - **Memória:** registos inválidos por escopo ou validade não influenciam o
   diagnóstico; correções preservam proveniência e histórico auditável.
 - **MCP:** somente ferramentas permitidas são visíveis e executáveis; chamadas
@@ -523,38 +543,32 @@ prompt, ferramentas ou modelo exige executar a suite e comparar taxa de
 sucesso, violações de política, ações desnecessárias, falsos positivos e custo
 quando aplicável.
 
-## 15. Plano incremental
+## 15. Fases e estado
 
-1. **Fundação e simulador:** criar projeto Python/UV independente, contratos de
-   domínio, datasets sintéticos, cenários determinísticos e verificações de
-   Data Quality sem agentes.
-2. **Persistência e harness:** SQLite, repositórios, pipeline runs, incidentes,
-   eventos, suite de avaliação e testes sem modelo.
-3. **Tools e runbooks:** interfaces tipadas, catálogo limitado, leitura de
-   dados persistidos e ações simuladas verificáveis/idempotentes.
-4. **Agentes:** Investigation, Remediation e
-   orquestrador; testar contratos e coordenação com doubles locais.
-5. **Segurança e recuperação:** autorização, aprovação, auditoria, checkpoints,
-   falhas injetadas e retoma.
-6. **MCP e memória:** servidor MCP da plataforma da origem integrado ao mesmo
-   gateway, catálogo, fixação por hash e políticas de memória.
-7. **Streamlit e avaliação ponta a ponta:** observabilidade, fluxo de
-   aprovação, histórico, cenários completos e documentação de execução.
+| Fase | Entrega | Estado |
+|---|---|---|
+| 1. Fundação e simulador | Projeto Python/UV independente, contratos, dados sintéticos e verificações determinísticas de Data Quality. | Implementada. |
+| 2. Persistência e harness | SQLite, repositórios, execuções/incidentes, eventos e testes sem modelo. | Implementada. |
+| 3. Tools e runbooks | Catálogo limitado, consultas, runbooks e ações simuladas verificáveis/idempotentes. | Implementada. |
+| 4. Agentes | Investigation, Remediation e orquestrador com contratos testáveis. | Implementada. |
+| 5. Segurança e recuperação | Políticas, auditoria, aprovações locais, checkpoints e retoma. | Parcial: aprovações não autenticam identidades; retoma de investigação reconstrói contexto em sessão nova. |
+| 6. MCP e memória | Servidor MCP no gateway comum, ferramentas fixadas por hash e memória com proveniência/validade. | Implementada. |
+| 7. UI e avaliação | Streamlit, histórico, telemetria, avaliação e documentação. | Implementada; qualidade semântica do texto livre e comparação ampla de modelos pendentes. |
+| 8. Qualidade local | Ruff, verificação do lock, testes e build. | Configurada para execução local; este projeto não usa workflows do GitHub. |
 
-Cada fase deve terminar com testes determinísticos e manter executáveis os
-cenários anteriores. O desenvolvimento começa pela criação do projeto UV
-independente e pelo simulador sintético, mantendo esta proposta como referência
-para validar as fases seguintes.
+Cada fase deve manter executáveis os cenários anteriores. O estado atual e os
+limites são registados no [progresso](progresso.md), em vez de tratar o plano
+original como descrição da implementação.
 
-## 16. Decisões em aberto para a fase de implementação
+## 16. Trabalho futuro e decisões de âmbito
 
-- Fornecedor e modelo usados fora dos testes determinísticos; confirmar se
-  “só local” também significa inferência sem qualquer chamada externa.
-- Quais ações simuladas serão incluídas no MVP e quais exigirão aprovação
-  obrigatória.
-- Formato e limites das regras configuráveis pelos utilizadores.
-- Política de retenção e exportação dos dados locais.
-- Se a memória será apenas por equipa ou também por pipeline e ambiente.
+- Restauro durável do estado completo da equipa, se for necessário sobreviver
+  a reinícios sem reconstrução e repetição de consultas.
+- Avaliação da qualidade semântica do texto livre e comparação ampla de modelos.
+- Autenticação real de solicitantes/aprovadores apenas se o sistema deixar de
+  ser um simulador académico local; não faz parte dos controlos atuais.
+- Formato e limites de regras configuráveis, política de retenção/exportação e
+  escopo futuro da memória.
 
 Estas decisões não alteram a separação principal: modelo propõe, serviços
 validam, autorização decide, executor age e verificador confirma.

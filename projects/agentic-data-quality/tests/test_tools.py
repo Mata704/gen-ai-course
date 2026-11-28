@@ -67,7 +67,7 @@ def test_successful_tool_results_redact_personal_data_recursively() -> None:
     })
 
     assert result == {
-        "message": f"Contact [REDACTED] or [REDACTED]; NIF [REDACTED]",
+        "message": "Contact [REDACTED] or [REDACTED]; NIF [REDACTED]",
         "nested": [{"details": "Alternate email: [REDACTED]"}],
         "nif": "[REDACTED]",
         "customer_phone": "[REDACTED]",

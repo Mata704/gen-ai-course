@@ -3,8 +3,22 @@
 Projeto independente com um simulador local de **ingestão de dados**:
 recebe um lote JSON, transforma os registos, executa um bloco de Data Quality
 determinístico e só carrega dados aprovados num destino SQLite.
-Os agentes serão integrados no ponto de intervenção da pipeline, não apenas
-numa conversa depois de a execução terminar.
+Os agentes intervêm no ponto de decisão da pipeline, não apenas numa conversa
+depois de a execução terminar.
+
+## Estado e limites
+
+O simulador, persistência, agentes, tools locais/MCP, memória, aprovações locais,
+interface e avaliação determinística estão implementados. A avaliação
+estruturada dos diagnósticos e a retoma de investigações ainda não restauram
+todo o estado volátil da equipa. Consulte o [registo de progresso](progresso.md)
+para o estado por marco e a [proposta de arquitetura](proposta-arquitetura.md)
+para distinguir o desenho-alvo do que existe hoje.
+
+Este é um projeto académico local, com dados sintéticos. Os nomes de
+solicitante/aprovador e a checkbox são autorrelatados: **não autenticam
+identidades nem constituem controlo de acesso**. Não ligar a ações, dados ou
+utilizadores de produção.
 
 ## Configuração
 
@@ -79,8 +93,8 @@ Usa apenas dados fictícios nesta fase.
 4. **Intervenção dos agentes:** se houver problemas, bloquear a entrega e
    emitir um incidente. Com agentes ativados, o serviço investiga o contexto
    persistido; sem agentes, aguarda uma investigação ou um lote corrigido.
-5. **Revalidação:** ponto reservado para voltar a executar o mesmo bloco de
-   qualidade após uma futura ação autorizada; por enquanto fica `skipped`.
+5. **Revalidação:** depois de uma correção ou ação autorizada, a nova tentativa
+   volta a executar o mesmo bloco determinístico de qualidade.
 6. **Carregamento:** apenas se o Data Quality passar, gravar na tabela
    `pipeline_output` do destino (`runs\warehouse.sqlite3`) e reler os registos
    para confirmar o efeito.
@@ -250,7 +264,7 @@ bloco `remediation` da sua
   `held`; a aprovação não autoriza por si só nem carrega a linha no warehouse.
   `Descartar` é uma disposição auditada, não uma eliminação física. A UI não
   autentica pessoas: os nomes indicados e o checkbox de confirmação são
-  autorrelatados, não provam a identidade.
+  autorrelatados e não podem ser usados como autorização real.
 - A UI também permite propor um novo limite para `minimum_count` (1–1000) ou
   `maximum_delay_minutes` (0–1440). Um segundo decisor e a política em código
   têm de aprovar a alteração; só esses limites podem ser alterados e a nova
@@ -264,6 +278,22 @@ bloco `remediation` da sua
 - O hook de saída mascara e-mails, telefones e NIFs portugueses detetados antes
   de devolver resultados aos agentes. É um filtro por padrões, não um sistema
   completo de deteção de identidade.
+
+## Retoma de investigações
+
+**Retomar uma investigação não restaura a sessão do modelo.** Depois de uma
+sessão ficar sem atividade durante 10 minutos, o operador pode encerrá-la como
+interrompida e iniciar uma sessão nova. O serviço reconstrói até 4.000
+caracteres de contexto a partir dos passos concluídos, ações e erros das três
+sessões mais recentes do incidente.
+
+O contexto reconstruído não restaura o estado em memória da equipa, como
+delegações já usadas, tarefas repetidas, evidência recolhida ou pergunta de
+seguimento pendente. A nova sessão volta a consultar as tools; as leituras
+podem repetir-se. As ações interrompidas têm um caminho separado: usam o mesmo
+`execution_run_id` idempotente e verificam a execução/destino antes de a
+finalizar ou repetir. Esta retoma local não é garantia de recuperação de um
+workflow arbitrário nem de uma sessão de modelo.
 
 Cenários de demonstração:
 
@@ -500,10 +530,13 @@ e também guardados em `events` no resultado JSON do CLI.
 
 ## Avaliação
 
-Executa os seis cenários versionados sem chamar modelos:
+Executa os seis cenários versionados sem chamar modelos. Por omissão, corre os
+conjuntos de desenvolvimento e de regressão reservada:
 
 ```powershell
 uv run --locked data-quality-eval
+uv run --locked data-quality-eval --split development
+uv run --locked data-quality-eval --split held_out
 ```
 
 O modo padrão verifica estados de pipeline e de qualidade, achados obrigatórios
@@ -515,11 +548,13 @@ uv run --locked data-quality-eval --agents
 uv run --locked data-quality-eval --agents --scenario orders-source-unavailable
 ```
 
-O modo `--agents` verifica o estado esperado do incidente, os papéis que
-participaram, as ações executadas e a quantidade final entregue. Os critérios
-não avaliam a semântica do texto livre do diagnóstico: referências de evidência
-e contratos estruturados continuam a ser verificados pelo harness. Este modo
-faz chamadas ao modelo e pode ter custos; o nome configurado fica no relatório.
+O modo `--agents` verifica também o código de causa, as tools citadas como
+evidência, os códigos de incerteza, os pedidos de ação (incluindo os bloqueados),
+o estado do incidente, os papéis e a quantidade entregue. Estes checks
+estruturados avaliam categorias e trajetória, não a qualidade linguística do
+texto livre; não usam um LLM como juiz. Mantém o conjunto `held_out` reservado
+ao testar alterações a prompts e tools. O modo `--agents` faz chamadas ao
+modelo e pode ter custos; o nome configurado fica no relatório.
 Usa `--output .\runs\evaluation.json` para guardar o relatório JSON, e
 `--workdir .\runs\evaluation` para preservar as bases SQLite de cada caso.
 O comando termina com código 0 se todos os casos passarem, 1 se houver casos
@@ -532,7 +567,10 @@ CLI devolvem o relatório; as iniciadas na UI são guardadas no histórico da UI
 
 ```powershell
 uv run --locked --extra dev pytest
+uv run --locked --extra dev ruff check src tests
 ```
+
+Os checks são executados localmente; este projeto não usa workflows do GitHub.
 
 Consulte a [proposta de arquitetura](proposta-arquitetura.md) para as fases
 seguintes e a correspondência com os exercícios do curso. O guia

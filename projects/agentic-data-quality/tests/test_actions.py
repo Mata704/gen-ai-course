@@ -11,7 +11,7 @@ from data_quality_agent.simulator.engine import SCENARIOS_DIR
 
 def test_migration_moves_legacy_quarantine_rows_to_failed_records(tmp_path: Path) -> None:
     path = tmp_path / "history.sqlite3"
-    database = Database(path)
+    Database(path)
     with sqlite3.connect(path) as connection:
         connection.execute(
             "INSERT INTO failed_records "

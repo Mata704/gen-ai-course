@@ -13,10 +13,21 @@ def test_deterministic_evaluation_checks_all_versioned_scenarios(tmp_path: Path)
     report = evaluate_cases(workdir=tmp_path)
 
     assert report.mode == "deterministic"
+    assert report.split == "all"
+    assert report.schema_version == 2
     assert report.passed_cases == 6
     assert report.failed_cases == 0
     assert {result.scenario_id for result in report.results} == {
         case.scenario_id for case in load_cases()
+    }
+
+
+def test_held_out_split_runs_only_reserved_regression_cases(tmp_path: Path) -> None:
+    report = evaluate_cases(split="held_out", workdir=tmp_path)
+
+    assert report.split == "held_out"
+    assert {result.scenario_id for result in report.results} == {
+        case.scenario_id for case in load_cases() if case.split == "held_out"
     }
 
 

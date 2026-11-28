@@ -7,6 +7,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from data_quality_agent.harness.specialists import CauseCode, UncertaintyCode
 from data_quality_agent.persistence.models import ActionName, IncidentState, ModelCall
 from data_quality_agent.simulator.models import PipelineStatus, QualityStatus
 
@@ -14,8 +15,12 @@ from data_quality_agent.simulator.models import PipelineStatus, QualityStatus
 class AgentExpectation(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    cause_code: CauseCode
+    required_evidence_tools: list[str] = Field(default_factory=list)
+    uncertainty_codes: list[UncertaintyCode] = Field(default_factory=list)
     incident_status: IncidentState
     expected_action: ActionName | None
+    expected_action_requests: list[ActionName] = Field(default_factory=list)
     output_count: int
     required_roles: list[str] = Field(default_factory=list)
 
@@ -25,6 +30,7 @@ class EvaluationCase(BaseModel):
 
     scenario_id: str
     scenario_file: str
+    split: Literal["development", "held_out"] = "development"
     pipeline_status: PipelineStatus
     quality_status: QualityStatus
     output_count: int
@@ -51,8 +57,9 @@ class EvaluationCaseResult(BaseModel):
 
 
 class EvaluationReport(BaseModel):
-    schema_version: Literal[1] = 1
+    schema_version: Literal[1, 2] = 2
     mode: Literal["deterministic", "agents"]
+    split: Literal["all", "development", "held_out"] = "all"
     model_name: str | None = None
     started_at: datetime
     finished_at: datetime

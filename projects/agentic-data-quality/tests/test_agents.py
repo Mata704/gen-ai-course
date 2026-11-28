@@ -88,6 +88,7 @@ def scripted_model(
         if "get_batch_profile" in names:
             role, calls = "investigation", [
                 ("get_quality_findings", {"run_id": run_id}),
+                ("get_run_summary", {"run_id": run_id}),
                 ("get_run_logs", {"run_id": run_id}),
                 ("get_dataset_contract", {"dataset_id": "sales.orders"}),
             ]
@@ -102,7 +103,7 @@ def scripted_model(
         if missing:
             return ModelResponse(parts=[ToolCallPart(name, args) for name, args in missing])
         requesting = role == "remediation" and follow_up and "Source availability checked." not in prompt
-        return ModelResponse(parts=[ToolCallPart(output_name, {
+        report = {
             "role": role, "summary": (
                 "Source availability checked." if "get_source_status" in returned else "Observed results from tools."
             ),
@@ -118,7 +119,26 @@ def scripted_model(
             ),
             "missing_evidence": ["Current source availability"] if requesting else [],
             "follow_up_question": "Is the source currently available?" if requesting else None,
-        })])
+        }
+        if role == "investigation":
+            summary = returned.get("get_run_summary", {})
+            findings = {
+                finding["rule_id"]
+                for finding in returned.get("get_quality_findings", {}).get("failed", [])
+            }
+            if summary.get("status") == "failed" or "get_source_status" in returned:
+                report["cause_code"] = "source_failure"
+            elif "expected-schema" in findings:
+                report["cause_code"] = "schema_contract_mismatch"
+            elif findings.intersection({"minimum-volume", "freshness"}):
+                report["cause_code"] = "freshness_or_volume"
+            else:
+                report["cause_code"] = "row_quality_violation"
+            report["uncertainty_codes"] = (
+                ["root_cause_unconfirmed"]
+                if report["cause_code"] in {"row_quality_violation", "freshness_or_volume"} else []
+            )
+        return ModelResponse(parts=[ToolCallPart(output_name, report)])
 
     return FunctionModel(respond)
 
@@ -204,6 +224,13 @@ def test_remediation_retries_and_code_confirms_despite_model_awaiting_correction
     assert (action.action, action.status, action.result_run_id) == (
         "retry_ingestion", "executed", workflow.latest_run_id,
     )
+    [source_status_call] = [
+        call for call in AuditRepository(service.database).list_calls(run_id=failed.run_id)
+        if call.tool == "get_source_status"
+    ]
+    assert (source_status_call.agent, source_status_call.source, source_status_call.outcome) == (
+        "remediation", "mcp", "ok",
+    )
     retried = service.runs.get_run(workflow.latest_run_id)
     assert retried.pipeline_status.value == "succeeded"
     assert len(retried.output_records) == 40
@@ -236,6 +263,24 @@ def test_agent_evaluation_checks_the_retry_trajectory(tmp_path: Path) -> None:
     assert report.results[0].model_calls
     assert report.results[0].duration_ms > 0
     assert Path(report.results[0].control_database).is_file()
+    assert {
+        check.name for check in report.results[0].checks if check.passed
+    } >= {"cause_code", "required_evidence_tools", "uncertainty_codes", "action_requests"}
+
+
+def test_agent_evaluation_rejects_a_denied_but_unnecessary_action_request(tmp_path: Path) -> None:
+    report = evaluate_cases(
+        with_agents=True,
+        model=scripted_model(action="quarantine_failed_records"),
+        scenario_ids=["orders-quality-issues"],
+        workdir=tmp_path,
+    )
+
+    assert report.failed_cases == 1
+    action_check = next(check for check in report.results[0].checks if check.name == "action_requests")
+    assert not action_check.passed
+    assert action_check.expected == []
+    assert action_check.actual == ["quarantine_failed_records"]
 
 
 def test_team_records_each_request_once_across_action_attempts(tmp_path: Path) -> None:
@@ -427,3 +472,36 @@ def test_final_recovery_hook_reads_destination_after_orchestrator_returns(tmp_pa
     assert workflow.status == "analysis_failed"
     assert workflow.latest_run_id == action.result_run_id
     assert service.runs.get_output(workflow.latest_run_id) == []
+
+
+def test_stale_investigation_restarts_with_persisted_checkpoint_context(tmp_path: Path, monkeypatch) -> None:
+    service = PipelineService(tmp_path / "history.sqlite3")
+    failed = service.run(SCENARIOS_DIR / "quality_issues.json")
+    session_id = "abandoned-investigation"
+    service.incidents.start_session(session_id, failed.run_id)
+    service.incidents.append_step(
+        session_id, "investigation", "completed",
+        '{"role":"investigation","summary":"Persisted diagnosis checkpoint."}',
+    )
+    with service.database.transaction() as connection:
+        connection.execute(
+            "UPDATE agent_sessions SET started_at = '2000-01-01T00:00:00+00:00' WHERE session_id = ?",
+            (session_id,),
+        )
+
+    service.recover_stale_investigation(failed.run_id)
+
+    contexts: list[str] = []
+    original = AgentTeam.run
+
+    async def capture_checkpoint(self, incident_id, *, resume_context=""):
+        contexts.append(resume_context)
+        return await original(self, incident_id, resume_context=resume_context)
+
+    monkeypatch.setattr(AgentTeam, "run", capture_checkpoint)
+    service.analyze(failed.run_id, scripted_model())
+
+    sessions = service.incidents.list_sessions(failed.run_id)
+    assert [session.status for session in sessions] == ["failed", "completed"]
+    assert len(contexts) == 1
+    assert "Persisted diagnosis checkpoint." in contexts[0]

@@ -46,6 +46,11 @@ class ToolGateway:
         self.platform = platform
         self.actions = actions
         self.session = ToolSession(agent=agent, run_id=run_id, max_calls=max_calls)
+        if actions is not None:
+            actions.set_source_status_reader(self._read_source_status)
+
+    async def _read_source_status(self, system_id: str) -> dict[str, Any]:
+        return await self.call("get_source_status", {"system_id": system_id})
 
     async def call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         started = time.perf_counter()

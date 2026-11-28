@@ -23,6 +23,10 @@ def main(argv: list[str] | None = None) -> int:
         help="Evaluate only this scenario ID; may be supplied more than once.",
     )
     parser.add_argument(
+        "--split", choices=("all", "development", "held_out"), default="all",
+        help="Evaluate all cases, development cases, or the held-out regression suite.",
+    )
+    parser.add_argument(
         "--output", type=Path,
         help="Write the JSON report to this path instead of stdout.",
     )
@@ -41,6 +45,7 @@ def main(argv: list[str] | None = None) -> int:
             with_agents=args.agents,
             model=configured_model() if args.agents else None,
             scenario_ids=args.scenario_ids,
+            split=args.split,
             workdir=args.workdir,
         )
     except (OSError, ValueError) as error:

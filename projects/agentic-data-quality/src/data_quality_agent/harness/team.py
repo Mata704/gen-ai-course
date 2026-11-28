@@ -90,7 +90,7 @@ class AgentTeam:
         self.no_progress = 0
         self.pending_question: str | None = None
         self.actions = None if executor is None else RemediationActions(
-            executor, platform, on_executed=self._moved_to,
+            executor, on_executed=self._moved_to,
         )
         self.gateways: dict[str, ToolGateway] = {}
         self.specialists = {role: self._build_specialist(role) for role in SPECIALISTS}
@@ -118,7 +118,9 @@ class AgentTeam:
         harness = SPECIALISTS[role]
         gateway = ToolGateway(
             DataQualityTools(self.runs, author=role), AuditRepository(self.runs.database), role,
-            platform=self.platform, actions=self.actions, run_id=self.run_id,
+            platform=self.platform,
+            actions=self.actions if role == "remediation" else None,
+            run_id=self.run_id,
         )
         self.gateways[role] = gateway
         observed = Observed()
@@ -149,7 +151,7 @@ class AgentTeam:
         def forward(spec: ToolSpec) -> Callable[..., Any]:
             async def call(**arguments: Any) -> dict[str, Any]:
                 result = await gateway.call(spec.name, arguments)
-                ok = "error" not in result and result.get("status") != "blocked"
+                ok = "error" not in result and isinstance(result.get("tool_ref"), str)
                 if ok:
                     self.evidence.add(json.dumps(
                         [self.run_id, spec.name, arguments, result_without_tool_refs(result)],
